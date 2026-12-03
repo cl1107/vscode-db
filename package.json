@@ -1,0 +1,162 @@
+{
+  "name": "vscode-db",
+  "displayName": "VS Code DB",
+  "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
+  "version": "0.1.0",
+  "publisher": "cl1107",
+  "private": true,
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cl1107/vscode-db.git"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:vscode-db.sources"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscode-db.add",
+        "title": "VS Code DB: Add Connection",
+        "icon": "$(add)"
+      },
+      {
+        "command": "vscode-db.remove",
+        "title": "VS Code DB: Remove Connection"
+      },
+      {
+        "command": "vscode-db.testConnection",
+        "title": "VS Code DB: Test Connection"
+      },
+      {
+        "command": "vscode-db.refresh",
+        "title": "VS Code DB: Refresh Connections",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vscode-db.query",
+        "title": "VS Code DB: Run Selected or Current SQL"
+      },
+      {
+        "command": "vscode-db.check",
+        "title": "VS Code DB: Check Sidecar"
+      },
+      {
+        "command": "vscode-db.reset",
+        "title": "VS Code DB: Stop Sidecar"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "vscode-db.query",
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "when": "editorTextFocus && editorLangId == sql"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vscode-db",
+          "title": "VS Code DB",
+          "icon": "media/database.svg"
+        }
+      ]
+    },
+    "views": {
+      "vscode-db": [
+        {
+          "id": "vscode-db.sources",
+          "name": "Connections"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "vscode-db.add",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscode-db.refresh",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "vscode-db.testConnection",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource"
+        },
+        {
+          "command": "vscode-db.remove",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "VS Code DB",
+      "properties": {
+        "vscode-db.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "restricted": true,
+          "description": "Absolute path to the verified openidea-server 0.1.57 executable."
+        },
+        "vscode-db.oracleTnsAdmin": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "restricted": true,
+          "description": "Optional absolute directory containing tnsnames.ora. Stop the sidecar after changing it."
+        },
+        "vscode-db.maxRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 200,
+          "description": "Maximum preview rows per SQL statement."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "test:host": "npm run build && node test/host-runner.cjs",
+    "sidecar:install": "bash scripts/install-sidecar.sh",
+    "package": "vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "vscode-jsonrpc": "10.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/vscode": "1.93.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

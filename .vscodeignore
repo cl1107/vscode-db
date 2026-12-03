@@ -1,0 +1,11 @@
+.github/**
+.vscode/**
+.gitignore
+src/**
+test/**
+scripts/**
+tsconfig.json
+build.mjs
+package-lock.json
+node_modules/**
+dist/sidecar.js

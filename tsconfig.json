@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "Node16", "strict": true, "skipLibCheck": true,
+    "jsx": "react-jsx", "noEmit": true, "types": ["node", "vscode"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
