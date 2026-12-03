@@ -1,18 +1,26 @@
 import * as vscode from 'vscode';
-import {randomBytes, randomUUID} from 'node:crypto';
+import {randomBytes} from 'node:crypto';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {Sidecar,VERSION,drivers,oracleEndpoint,type Driver,type Source,type Outcome} from './sidecar';
+import {Sidecar,VERSION,type Source,type Outcome} from './sidecar';
+import {openConnectionEditor} from './connections';
+import {openTable,showTableDdl} from './table';
+import {registerSqlCompletion} from './completion';
+import {SqlContexts,type SqlBinding} from './sql-context';
 
 type Node =
   {kind:'source';source:Source} |
   {kind:'schema';source:Source;schema:string} |
   {kind:'table';source:Source;schema:string;table:string;tableKind:string} |
   {kind:'column';name:string;dataType:string};
-const ports={oracle:1521,postgres:5432,mysql:3306};
+type SqlTarget={source:Source;binding:SqlBinding};
+type Manual={sidecar:Sidecar;revision:number;source:Source;console?:string};
 const labels={oracle:'Oracle',sqlite:'SQLite',postgres:'PostgreSQL',mysql:'MySQL / MariaDB'};
 const settings=()=>vscode.workspace.getConfiguration('vscode-db');
 const errorText=(x:unknown)=>x instanceof Error?x.message:String(x);
+const txKey=(source:Source,binding:SqlBinding)=>source.driver==='postgres'&&binding.console?
+  JSON.stringify([source.id,binding.console]):source.id;
+
 function defaultBinary() {
   const os=process.platform==='darwin'?'macos':process.platform;
   const arch=process.arch==='arm64'?'aarch64':process.arch==='x64'?'x86_64':process.arch;
@@ -22,10 +30,15 @@ function defaultBinary() {
 export function activate(context:vscode.ExtensionContext) {
   let sidecar:Sidecar|undefined;
   let selectedId:string|undefined;
-  let running=false;
+  let activeQuery:AbortController|undefined;
   const refresh=new vscode.EventEmitter<Node|undefined>();
   const output=vscode.window.createOutputChannel('VS Code DB');
-  context.subscriptions.push(refresh,output,{dispose:()=>sidecar?.dispose()});
+  const sql=new SqlContexts(context);
+  const manual=new Map<string,Manual>();
+  const known=new Map<string,Source>();
+  const bar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
+  bar.command='vscode-db.bindConnection';
+  context.subscriptions.push(refresh,output,bar,{dispose:()=>{activeQuery?.abort();sidecar?.dispose();}});
   const engine=()=> {
     if(!vscode.workspace.isTrusted) throw new Error('VS Code DB is unavailable in Restricted Mode.');
     return sidecar??=new Sidecar({
@@ -33,6 +46,12 @@ export function activate(context:vscode.ExtensionContext) {
       storage:context.globalStorageUri.fsPath,
       tnsAdmin:settings().get<string>('oracleTnsAdmin')?.trim()
     });
+  };
+  const syncSources=async ()=>{
+    const values=await engine().sources();
+    known.clear();
+    for(const src of values)known.set(src.id,src);
+    return values;
   };
   const secretKey=(id:string)=>`db.password.${id}`;
   const password=(source:Source)=>source.driver==='sqlite'?Promise.resolve(undefined):context.secrets.get(secretKey(source.id));
@@ -44,40 +63,38 @@ export function activate(context:vscode.ExtensionContext) {
       switch(node.kind){
         case 'source': {
           const item=new vscode.TreeItem(node.source.name,vscode.TreeItemCollapsibleState.Collapsed);
-          item.id=node.source.id;item.contextValue='vscodeDbSource';item.description=labels[node.source.driver];item.iconPath=new vscode.ThemeIcon('database');
-          return item;
+          item.id=node.source.id;item.contextValue='vscodeDbSource';item.description=`${labels[node.source.driver]}${node.source.readOnly?' · read only':''}`;
+          item.iconPath=new vscode.ThemeIcon('database');return item;
         }
         case 'schema':{
           const item=new vscode.TreeItem(node.schema,vscode.TreeItemCollapsibleState.Collapsed);
-          item.id=JSON.stringify([node.source.id,node.schema]); item.iconPath=new vscode.ThemeIcon('folder');
+          item.id=JSON.stringify([node.source.id,node.schema]);item.contextValue='vscodeDbSchema';item.iconPath=new vscode.ThemeIcon('folder');
           return item;
         }
         case 'table':{
           const item=new vscode.TreeItem(node.table,vscode.TreeItemCollapsibleState.Collapsed);
-          item.id=JSON.stringify([node.source.id,node.schema,node.table]); item.description=node.tableKind; item.iconPath=new vscode.ThemeIcon('table');
+          item.id=JSON.stringify([node.source.id,node.schema,node.table]);item.contextValue='vscodeDbTable';item.description=node.tableKind;
+          item.iconPath=new vscode.ThemeIcon(node.tableKind==='table'?'table':'eye');
+          item.command={command:'vscode-db.openTable',title:'Open Data',arguments:[node]};
           return item;
         }
         case 'column':{
           const item=new vscode.TreeItem(node.name);
-          item.description=node.dataType;item.iconPath=new vscode.ThemeIcon('symbol-field');
-          return item;
+          item.description=node.dataType;item.iconPath=new vscode.ThemeIcon('symbol-field');return item;
         }
       }
     },
     async getChildren(node):Promise<Node[]> {
       try {
         const db=engine();
-        if(!node) return (await db.sources()).map(source=>({kind:'source',source}));
+        if(!node)return (await syncSources()).map(source=>({kind:'source',source}));
         switch(node.kind) {
-          case 'source': await connect(node.source,db); return (await db.schemas(node.source.id)).map(schema=>({kind:'schema',source:node.source,schema}));
-          case 'schema': return (await db.tables(node.source.id,node.schema)).map(x=>({kind:'table',source:node.source,schema:node.schema,table:x.name,tableKind:x.kind}));
-          case 'table': return (await db.columns(node.source.id,node.schema,node.table)).map(x=>({kind:'column',name:x.name,dataType:x.typeName}));
-          case 'column': return [];
+          case 'source':await connect(node.source,db);return (await db.schemas(node.source.id)).map(schema=>({kind:'schema',source:node.source,schema}));
+          case 'schema':return (await db.tables(node.source.id,node.schema)).map(x=>({kind:'table',source:node.source,schema:node.schema,table:x.name,tableKind:x.kind}));
+          case 'table':return (await db.columns(node.source.id,node.schema,node.table)).map(x=>({kind:'column',name:x.name,dataType:x.typeName}));
+          case 'column':return [];
         }
-      } catch(error) {
-        output.appendLine(`Tree unavailable: ${errorText(error)}`);
-        throw new Error(errorText(error));
-      }
+      }catch(error){output.appendLine(`Tree unavailable: ${errorText(error)}`);throw new Error(errorText(error));}
     }
   };
   context.subscriptions.push(vscode.window.registerTreeDataProvider('vscode-db.sources',provider));
@@ -86,129 +103,240 @@ export function activate(context:vscode.ExtensionContext) {
       try{return await fn(arg);}catch(error){report(error);return undefined;}
     }));
   };
-  const pickSource=async (node?:Node,remember=false)=>{
-    if(node?.kind==='source')return node.source;
-    const sources=await engine().sources();
+  const pickSource=async (node?:Node)=>{
+    if(node&&'source' in node)return node.source;
+    const sources=await syncSources();
     if(!sources.length){void vscode.window.showInformationMessage('VS Code DB: Add a connection first.');return;}
-    const ordered=remember?[...sources].sort((a,b)=>Number(b.id===selectedId)-Number(a.id===selectedId)):sources;
-    const items=ordered.map(source=>({label:source.name,description:labels[source.driver],source}));
-    const pick=await vscode.window.showQuickPick(items,{
-      title:'VS Code DB: Choose a read-only connection',
-      placeHolder:remember&&selectedId?'Last used connection appears first':undefined
-    });
+    const ordered=[...sources].sort((a,b)=>Number(b.id===selectedId)-Number(a.id===selectedId));
+    const pick=await vscode.window.showQuickPick(ordered.map(source=>({label:source.name,description:labels[source.driver],source})),{title:'VS Code DB: Choose connection'});
     return pick?.source;
   };
-  register('add',async ()=>{
-    const input=await vscode.window.showQuickPick(drivers.map(driver=>({label:labels[driver],driver})),{title:'VS Code DB: Add read-only connection'});
-    if(!input)return;
-    const name=await ask('Connection name');
-    if(name===undefined)return;
-    const base={id:randomUUID(),name,readOnly:true as const};
-    const driver:Driver=input.driver;
-    let source:Source,pass:string|undefined;
-    if(driver==='sqlite'){
-      const files=await vscode.window.showOpenDialog({canSelectMany:false,canSelectFiles:true,canSelectFolders:false,openLabel:'Use existing SQLite file'});
-      if(!files?.[0])return;
-      source={...base,driver,file:files[0].fsPath};
-    }else{
-      const oracle=driver==='oracle';
-      const database=oracle?await ask('Oracle service name, TNS alias, EZConnect or full TNS descriptor'):undefined;
-      if(oracle&&database===undefined)return;
-      const isDescriptor=oracle&&!!database&&(database.startsWith('(')||database.includes('/'));
-      const tnsAlias=oracle&&!isDescriptor?
-        await vscode.window.showQuickPick(['TNS alias','Service name'],{title:'How should OpenIDEA resolve this name?'}):'Service name';
-      if(tnsAlias===undefined)return;
-      if(tnsAlias==='TNS alias'&&!settings().get<string>('oracleTnsAdmin')?.trim()&&!process.env.TNS_ADMIN&&!process.env.ORACLE_HOME) {
-        throw new Error('Set VS Code DB: Oracle Tns Admin to the directory containing tnsnames.ora before adding a TNS alias.');
-      }
-      const host=isDescriptor||tnsAlias==='TNS alias'?'localhost':await ask('Database host',{value:'localhost'});
-      if(host===undefined)return;
-      const rawPort=isDescriptor||tnsAlias==='TNS alias'?String(ports[driver]):await ask('Database port',{value:String(ports[driver]),validateInput:v=>/^\d+$/.test(v)&&Number(v)>0&&Number(v)<=65535?undefined:'Enter a port between 1 and 65535.'});
-      if(rawPort===undefined)return;
-      const db=oracle?database:await ask('Database name');
-      if(db===undefined)return;
-      const user=await ask('Database username');
-      if(user===undefined)return;
-      pass=await vscode.window.showInputBox({title:'Database password',password:true,ignoreFocusOut:true,prompt:'Stored in VS Code SecretStorage only'});
-      if(pass===undefined)return;
-      const tls=oracle?'prefer':await vscode.window.showQuickPick([
-        {label:'Verify server certificate and hostname',value:'verifyFull' as const},
-        {label:'Prefer TLS (may allow plaintext)',value:'prefer' as const}
-      ],{title:'Database TLS mode'}).then(x=>x?.value);
-      if(tls===undefined)return;
-      const endpoint=oracle?oracleEndpoint(db,tnsAlias==='TNS alias'?'alias':'service',host,Number(rawPort)):
-        {host,port:Number(rawPort),database:db};
-      source={...base,driver,...endpoint,user,ssl:tls};
+  function updateBar() {
+    const doc=vscode.window.activeTextEditor?.document;
+    if(!doc||doc.languageId!=='sql'){bar.hide();return;}
+    const binding=sql.get(doc);
+    const src=binding?known.get(binding.sourceId):undefined;
+    const pending=binding&&src&&manual.has(txKey(src,binding));
+    bar.text=src?`$(database) ${src.name}${binding?.schema?' · '+binding.schema:''}${pending?' · TX':''}`:'$(database) Choose SQL Connection';
+    bar.tooltip='Change the connection or schema for this SQL file';
+    bar.show();
+  }
+  const pickTarget=async (document:vscode.TextDocument,force=false,node?:Node):Promise<SqlTarget|undefined>=>{
+    const old=sql.get(document);
+    if(old&&!force){
+      const source=(await syncSources()).find(x=>x.id===old.sourceId);
+      if(source)return {source,binding:old};
     }
-    const db=engine();
-    const version=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'VS Code DB: Testing connection'},()=>db.test(source,pass));
-    if(pass!==undefined)await context.secrets.store(secretKey(source.id),pass);
-    try{await db.saveSource(source);}catch(error){await context.secrets.delete(secretKey(source.id));throw error;}
-    selectedId=source.id;refresh.fire(undefined);
-    void vscode.window.showInformationMessage(`VS Code DB: Added ${name} (${version}).`);
+    const source=await pickSource(node);
+    if(!source)return;
+    let schema=node?.kind==='schema'||node?.kind==='table'?node.schema:undefined;
+    if(force&&!schema){
+      const db=engine();
+      await connect(source,db);
+      const values=await db.schemas(source.id);
+      const choice=await vscode.window.showQuickPick([{label:'Default schema',schema:undefined},...values.map(x=>({label:x,schema:x}))],{title:'VS Code DB: SQL schema'});
+      if(!choice)return;
+      schema=choice.schema;
+    }
+    selectedId=source.id;
+    const binding=await sql.bind(document,source,schema);
+    updateBar();
+    return {source,binding};
+  };
+  const validManual=(key:string,db:Sidecar)=>{
+    const tx=manual.get(key);
+    if(tx&&(tx.sidecar!==db||tx.revision!==db.revision||!db.running)){
+      manual.delete(key);
+      updateBar();
+      throw new Error('The sidecar restarted. The manual transaction is no longer active; check the database before retrying.');
+    }
+    return tx;
+  };
+  const requireNoManual=(id:string)=>{
+    if([...manual.values()].some(tx=>tx.source.id===id))throw new Error('Finish the manual transaction and return to auto-commit first.');
+  };
+  const connectionEditor=(source?:Source)=>openConnectionEditor(context,{
+    source,
+    test:async(candidate,pass)=>{
+      const secret=pass===undefined?await password(candidate):pass;
+      try{return await engine().test(candidate,secret);}catch(error){
+        const detail=errorText(error);
+        throw new Error(secret?detail.split(secret).join('••••••'):detail);
+      }
+    },
+    save:async(candidate,pass)=>{
+      if(activeQuery)throw new Error('Wait for the current query to finish.');
+      requireNoManual(candidate.id);
+      const db=engine(),key=secretKey(candidate.id),old=await context.secrets.get(key);
+      const change=candidate.driver==='sqlite'||pass!==undefined;
+      if(change){
+        if(candidate.driver!=='sqlite'&&pass)await context.secrets.store(key,pass);
+        else await context.secrets.delete(key);
+      }
+      try{await db.saveSource(candidate);}catch(error){
+        if(change){if(old!==undefined)await context.secrets.store(key,old);else await context.secrets.delete(key);}
+        throw error;
+      }
+      await syncSources();
+      selectedId=candidate.id;
+      refresh.fire(undefined);updateBar();
+    }
   });
+  register('add',()=>connectionEditor());
+  register('edit',async node=>{const source=await pickSource(node);if(source)connectionEditor(source);});
   register('remove',async node=>{
     const source=await pickSource(node); if(!source)return;
+    if(activeQuery)throw new Error('Wait for the current query to finish.');
+    requireNoManual(source.id);
     const answer=await vscode.window.showWarningMessage(`Remove the saved connection “${source.name}”? No database data will be deleted.`,{modal:true},'Remove');
     if(answer!=='Remove')return;
     await engine().removeSource(source.id);
     await context.secrets.delete(secretKey(source.id));
+    await sql.forgetSource(source.id);
+    known.delete(source.id);
     if(selectedId===source.id)selectedId=undefined;
-    refresh.fire(undefined);
+    refresh.fire(undefined);updateBar();
   });
   register('testConnection',async node=>{
     const source=await pickSource(node);if(!source)return;
-    const version=await engine().test(source,await password(source));
+    const version=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Testing ${source.name}`},async()=>engine().test(source,await password(source)));
     void vscode.window.showInformationMessage(`VS Code DB: ${source.name} connected (${version}).`);
   });
   register('check',async()=>{
-    await engine().start();
-    refresh.fire(undefined);
+    await engine().start();await syncSources();refresh.fire(undefined);updateBar();
     void vscode.window.showInformationMessage(`VS Code DB: OpenIDEA ${VERSION} is ready.`);
     return true;
   });
   register('refresh',()=>refresh.fire(undefined));
-  register('reset',()=>{sidecar?.dispose();sidecar=undefined;});
+  register('reset',async()=>{
+    if(manual.size){
+      const answer=await vscode.window.showWarningMessage('Stopping the sidecar closes all connections and rolls back uncommitted work.',{modal:true},'Stop');
+      if(answer!=='Stop')return;
+    }
+    activeQuery?.abort();sidecar?.dispose();sidecar=undefined;manual.clear();updateBar();
+  });
+  register('disconnect',async node=>{
+    const source=await pickSource(node);if(!source)return;
+    if(activeQuery)throw new Error('Wait for the current query to finish.');
+    requireNoManual(source.id);
+    await engine().disconnect(source.id);refresh.fire(undefined);
+  });
+  register('newConsole',async node=>{
+    const source=await pickSource(node);if(!source)return;
+    await connect(source);
+    await sql.create(source,node?.kind==='schema'||node?.kind==='table'?node.schema:undefined);
+    known.set(source.id,source);updateBar();
+  });
+  register('bindConnection',async node=>{
+    const document=vscode.window.activeTextEditor?.document;
+    if(!document)throw new Error('Open a SQL editor first.');
+    const old=sql.get(document);
+    const src=old&&known.get(old.sourceId);
+    if(src&&old&&manual.has(txKey(src,old)))throw new Error('Finish the current manual transaction before rebinding.');
+    await pickTarget(document,true,node);
+  });
+  register('openTable',async node=>{
+    if(node?.kind!=='table')return;
+    const db=engine();await connect(node.source,db);
+    await openTable({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind,beforeWrite:()=>requireNoManual(node.source.id)});
+  });
+  register('tableDdl',async node=>{
+    if(node?.kind!=='table')return;
+    const db=engine();await connect(node.source,db);
+    await showTableDdl({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind});
+  });
   register('query',async()=>{
-    if(running)throw new Error('A query is already running in this window.');
+    if(activeQuery)throw new Error('A query is already running in this window.');
     const editor=vscode.window.activeTextEditor;
     if(!editor)throw new Error('Open a SQL editor first.');
     const {document,selection}=editor;
     const text=document.getText(),from=document.offsetAt(selection.start),to=document.offsetAt(selection.end);
-    running=true;
+    const abort=new AbortController();
+    activeQuery=abort;
     try {
-      const source=await pickSource(undefined,true);if(!source)return;
-      selectedId=source.id;
-      const db=engine();
+      const target=await pickTarget(document);if(!target||abort.signal.aborted)return;
+      const {source,binding}=target;
+      const db=engine(),tx=validManual(txKey(source,binding),db);
       const maxRows=settings().get<number>('maxRows',200);
-      const outcomes=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`VS Code DB: Querying ${source.name}`,cancellable:true},async (_progress,token)=>{
-        const abort=new AbortController();
+      const outcomes=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Querying ${source.name}`,cancellable:true},async (_progress,token)=>{
         const cancel=token.onCancellationRequested(()=>abort.abort());
         if(token.isCancellationRequested)abort.abort();
         try {
           if(!abort.signal.aborted)await connect(source,db);
           if(abort.signal.aborted)return [];
-          return await db.query({id:source.id,text,from,to,maxRows},abort.signal).catch(error=>{
-            if(abort.signal.aborted)return [];
-            throw error;
-          });
+          if(tx)validManual(txKey(source,binding),db);
+          const console=source.driver==='postgres'?binding.console:undefined;
+          return await db.query({id:source.id,text,from,to,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined},abort.signal)
+            .catch(error=>{if(abort.signal.aborted)return [];throw error;});
         } finally {cancel.dispose();}
       });
       if(outcomes.length)showResults(context,source.name,outcomes);
-    } finally {running=false;}
+      else if(abort.signal.aborted)void vscode.window.showInformationMessage('VS Code DB: Query cancelled.');
+      else void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');
+    } finally {activeQuery=undefined;updateBar();}
   });
-  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event=>{
-    if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
-      sidecar?.dispose();sidecar=undefined;refresh.fire(undefined);
+  register('cancelQuery',()=>activeQuery?.abort());
+  const requireTarget=async()=>{
+    if(activeQuery)throw new Error('Wait for the current query to finish.');
+    const document=vscode.window.activeTextEditor?.document;
+    if(!document)throw new Error('Open a SQL console first.');
+    return pickTarget(document);
+  };
+  register('toggleManualCommit',async()=>{
+    const target=await requireTarget();if(!target)return;
+    const {source,binding}=target,db=engine(),key=txKey(source,binding),existing=validManual(key,db);
+    if(source.readOnly)throw new Error('Manual transactions are available on writable connections only.');
+    if(existing){
+      const answer=await vscode.window.showWarningMessage('Return to auto-commit and roll back uncommitted work?',{modal:true},'Switch to auto-commit');
+      if(answer!=='Switch to auto-commit')return;
+      await db.setManual(source.id,false,existing.console);
+      manual.delete(key);
+    }else{
+      const console=source.driver==='postgres'?binding.console:undefined;
+      if(!console){
+        const answer=await vscode.window.showInformationMessage('Manual mode is shared by SQL editors using this connection. Commit or roll back before disconnecting.',{modal:true},'Enable manual mode');
+        if(answer!=='Enable manual mode')return;
+      }
+      await connect(source,db);
+      await db.setManual(source.id,true,console);
+      manual.set(key,{sidecar:db,revision:db.revision,source,console});
     }
-  }));
-  // Internal API used by the Extension Development Host integration test.
-  return {engine,provider,showResults:(source:string,outcomes:Outcome[])=>showResults(context,source,outcomes)};
-}
-
-async function ask(title:string,options:vscode.InputBoxOptions={}) {
-  const value=await vscode.window.showInputBox({title,ignoreFocusOut:true,validateInput:v=>v.trim()?undefined:'Required.',...options});
-  return value?.trim();
+    updateBar();
+    void vscode.window.showInformationMessage(existing?'VS Code DB: Auto-commit enabled.':'VS Code DB: Manual commit enabled.');
+  });
+  const finish=async(commit:boolean)=>{
+    const target=await requireTarget();if(!target)return;
+    const {source,binding}=target,db=engine(),tx=validManual(txKey(source,binding),db);
+    if(!tx)throw new Error('Manual commit is not enabled for this SQL console.');
+    const action=commit?'Commit':'Roll back';
+    const answer=await vscode.window.showWarningMessage(`${action} pending SQL changes on “${source.name}”?`,{modal:true},action);
+    if(answer!==action)return;
+    validManual(txKey(source,binding),db);
+    await db.transaction(source.id,commit,tx.console);
+    void vscode.window.showInformationMessage(commit?'VS Code DB: Transaction committed.':'VS Code DB: Transaction rolled back.');
+  };
+  register('commit',()=>finish(true));
+  register('rollback',()=>finish(false));
+  registerSqlCompletion(context,document=>{
+    const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
+    return src&&sidecar?.running?{engine:sidecar,source:src,schema:binding?.schema}:undefined;
+  });
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(updateBar),
+    vscode.workspace.onDidCloseTextDocument(document=>{
+      const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
+      if(!binding?.console||src?.driver!=='postgres'||!sidecar?.running)return;
+      manual.delete(txKey(src,binding));
+      void sidecar.releaseConsole(binding.console,src.id).catch(report);
+    }),
+    vscode.workspace.onDidChangeConfiguration(event=>{
+      if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
+        activeQuery?.abort();sidecar?.dispose();sidecar=undefined;refresh.fire(undefined);updateBar();
+      }
+    })
+  );
+  updateBar();
+  return {engine,provider,sql,showResults:(source:string,outcomes:Outcome[])=>showResults(context,source,outcomes)};
 }
 
 let resultPanel:vscode.WebviewPanel|undefined;
@@ -224,7 +352,6 @@ function showResults(context:vscode.ExtensionContext,source:string,outcomes:Outc
   const nonce=randomBytes(24).toString('base64');
   const js=panel.webview.asWebviewUri(vscode.Uri.joinPath(dist,'results.js'));
   const css=panel.webview.asWebviewUri(vscode.Uri.joinPath(dist,'results.css'));
-  // JSON is inert and escaped before insertion. The webview never receives secrets.
   const json=JSON.stringify({source,outcomes}).replace(/</g,'\\u003c');
   panel.webview.html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width,initial-scale=1">

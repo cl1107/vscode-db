@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "cl1107",
   "private": true,
   "engines": {
@@ -20,7 +20,8 @@
   },
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onView:vscode-db.sources"
+    "onView:vscode-db.sources",
+    "onLanguage:sql"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -58,6 +59,52 @@
       {
         "command": "vscode-db.reset",
         "title": "VS Code DB: Stop Sidecar"
+      },
+      {
+        "command": "vscode-db.edit",
+        "title": "VS Code DB: Edit Connection",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "vscode-db.disconnect",
+        "title": "VS Code DB: Disconnect",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "vscode-db.newConsole",
+        "title": "VS Code DB: New SQL Console",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "vscode-db.bindConnection",
+        "title": "VS Code DB: Bind SQL Connection and Schema"
+      },
+      {
+        "command": "vscode-db.openTable",
+        "title": "VS Code DB: Open Table Data",
+        "icon": "$(table)"
+      },
+      {
+        "command": "vscode-db.tableDdl",
+        "title": "VS Code DB: Show Table DDL",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "vscode-db.cancelQuery",
+        "title": "VS Code DB: Cancel Running Query",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "vscode-db.toggleManualCommit",
+        "title": "VS Code DB: Toggle Manual Commit"
+      },
+      {
+        "command": "vscode-db.commit",
+        "title": "VS Code DB: Commit SQL Transaction"
+      },
+      {
+        "command": "vscode-db.rollback",
+        "title": "VS Code DB: Roll Back SQL Transaction"
       }
     ],
     "keybindings": [
@@ -100,12 +147,46 @@
       ],
       "view/item/context": [
         {
+          "command": "vscode-db.newConsole",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource || view == vscode-db.sources && viewItem == vscodeDbSchema",
+          "group": "inline@1"
+        },
+        {
+          "command": "vscode-db.edit",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "group": "inline@2"
+        },
+        {
+          "command": "vscode-db.openTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscode-db.tableDdl",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "navigation@2"
+        },
+        {
           "command": "vscode-db.testConnection",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource"
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "group": "connection@1"
+        },
+        {
+          "command": "vscode-db.disconnect",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "group": "connection@2"
         },
         {
           "command": "vscode-db.remove",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource"
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "group": "connection@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "vscode-db.newConsole",
+          "when": "editorLangId == sql",
+          "group": "navigation@20"
         }
       ]
     },

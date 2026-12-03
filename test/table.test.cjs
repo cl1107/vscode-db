@@ -1,0 +1,51 @@
+const assert=require('node:assert/strict');
+const {test}=require('node:test');
+const {execFileSync}=require('node:child_process');
+const {mkdtemp,rm}=require('node:fs/promises');
+const {tmpdir}=require('node:os');
+const {join,resolve}=require('node:path');
+const {buildSync}=require('esbuild');
+const model={exports:{}};
+new Function('module','exports',buildSync({entryPoints:[resolve(__dirname,'../src/table-model.ts')],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(model,model.exports);
+const {decodePage,buildEdits,dataFilter,pageCsv,pageCsvBytes,rowEdits}=model.exports;
+const {Sidecar}=require('../dist/sidecar.js');
+test('table filters are literal-only and spreadsheet formula cells are neutralized',()=>{
+  const data={columns:[{name:'name',typeName:'TEXT',primaryKey:false}],rows:[['=1+2'],['safe'],[null]],hasMore:false,offset:0};
+  assert.equal(dataFilter({column:'name',op:'equals',text:"O'Reilly"},data.columns,false),'"name" = \'O\'\'Reilly\'');
+  assert.throws(()=>dataFilter({column:'name',op:'equals',text:'unsafe;'},data.columns,false));
+  assert.throws(()=>dataFilter({column:'other',op:'null',text:''},data.columns,false));
+  assert.match(pageCsv(data),/"'=1\+2"/);
+  assert.throws(()=>buildEdits(data,[{row:0,column:0,value:'no'}]),/primary key/);
+});
+test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edit',{skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
+  const folder=await mkdtemp(join(tmpdir(),'vscode-db-table-'));
+  const file=join(folder,'data.sqlite');
+  const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(folder,'state')});
+  const source={id:'grid-fixture',name:'Grid fixture',driver:'sqlite',file,readOnly:false};
+  const target={id:source.id,schema:'main',table:'people'};
+  const get=async(offset,filter=null)=>decodePage(await db.tableCommand('db_table_page',{...target,request:db.nextRequestId(),sort:[{column:'id',descending:true}],offset,limit:1,filter}));
+  try{
+    execFileSync('sqlite3',[file,"CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO people VALUES (1, 'first'), (9007199254740993, 'second');"]);
+    await db.saveSource(source);
+    await db.connect(source);
+    const first=await get(0);
+    assert.equal(first.hasMore,true);
+    assert.deepEqual(first.rows,[['9007199254740993','second']]);
+    assert.deepEqual((await get(1)).rows,[['1','first']]);
+    assert.deepEqual((await get(0,dataFilter({column:'name',op:'equals',text:'first'},first.columns,false))).rows,[['1','first']]);
+    assert.match(await db.tableCommand('db_ddl',target),/CREATE TABLE/i);
+    assert.throws(()=>buildEdits(first,[{row:0,column:0,value:'17'}]),/primary key/);
+    const edits=buildEdits(first,[{row:0,column:1,value:"O'Reilly"}]);
+    assert.equal(await db.tableCommand('db_apply_edits',{...target,edits}),1);
+    const combined=pageCsvBytes(await get(0),true)+pageCsvBytes(await get(1),false);
+    assert.equal(combined.split('\r\n').length,4);
+    assert.equal(combined.match(/"id","name"/g).length,1);
+    assert.deepEqual((await get(0)).rows,[['9007199254740993',"O'Reilly"]]);
+    const beforeDelete=await get(0);
+    assert.throws(()=>rowEdits(beforeDelete,[],[1],[]),/complete primary key/);
+    const staged=rowEdits(beforeDelete,[],[0],[[{column:0,value:'42'},{column:1,value:'new row'}]]);
+    assert.equal(await db.tableCommand('db_apply_edits',{...target,edits:staged}),2);
+    assert.deepEqual((await get(0)).rows,[['42','new row']]);
+    assert.deepEqual((await get(1)).rows,[['1','first']]);
+  }finally{db.dispose();await new Promise(r=>setTimeout(r,100));await rm(folder,{recursive:true,force:true});}
+});

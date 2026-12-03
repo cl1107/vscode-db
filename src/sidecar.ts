@@ -8,7 +8,7 @@ export const VERSION = '0.1.57';
 export const PROTOCOL = 4;
 export const drivers = ['oracle', 'sqlite', 'postgres', 'mysql'] as const;
 export type Driver = typeof drivers[number];
-type Base = {id: string; name: string; readOnly: true};
+type Base = {id: string; name: string; readOnly: boolean};
 export type Source = Base & (
   {driver:'sqlite'; file:string} |
   {driver:'oracle'|'postgres'|'mysql'; host:string; port:number; database:string; user:string; ssl:'prefer'|'verifyFull'}
@@ -31,7 +31,8 @@ export function oracleEndpoint(value:string,mode:'service'|'alias',host='localho
 }
 export type Column = {name:string; typeName:string};
 export type Grid = {columns:Column[]; rows:(string|null)[][]; hasMore:boolean; elapsedMs:number; truncated:number};
-export type Outcome = {kind:'rows'; sql:string; grid:Grid} | {kind:'error'; sql:string; message:string};
+export type Outcome = {kind:'rows'; sql:string; grid:Grid} | {kind:'affected'; sql:string; count:number; elapsedMs:number} | {kind:'error'; sql:string; message:string};
+export type TableRpcCommand = 'db_table_page'|'db_apply_edits'|'db_ddl'|'db_table_details'|'cancel_request';
 type Statement = {text:string; from:number; to:number};
 
 export function record(x:unknown): x is Record<string, unknown> {
@@ -68,6 +69,8 @@ function outcome(x:unknown):Outcome {
   const err=field(x,'error');
   if (typeof err === 'string') return {kind:'error',sql,message:err};
   const raw=field(x,'result');
+  const affected=field(raw,'affected');
+  if(typeof affected==='number')return {kind:'affected',sql,count:num(affected),elapsedMs:num(field(raw,'elapsedMs'))};
   const columns=list(field(raw,'columns'),column);
   const rows=list(field(raw,'rows'), row => list(row, cell => cell === null ? null : str(cell)));
   if (rows.some(row=>row.length!==columns.length)) throw new Error('Unexpected OpenIDEA response: row width mismatch.');
@@ -76,17 +79,18 @@ function outcome(x:unknown):Outcome {
 }
 function safeSource(raw:unknown):Source {
   const id=str(field(raw,'id')), name=str(field(raw,'name')), driver=field(raw,'driver');
-  if (field(raw,'readOnly') !== true) throw new Error('Only read-only data sources are supported by this release.');
-  if (driver === 'sqlite') return {id,name,driver,file:str(field(raw,'file')),readOnly:true};
+  const readOnly=flag(field(raw,'readOnly'));
+  if (driver === 'sqlite') return {id,name,driver,file:str(field(raw,'file')),readOnly};
   if (driver !== 'oracle' && driver !== 'postgres' && driver !== 'mysql') throw new Error('Unsupported sidecar driver.');
   const ssl=field(raw,'ssl');
   if (ssl !== 'prefer' && ssl !== 'verifyFull') throw new Error('Unsupported TLS setting.');
-  return {id,name,driver,host:str(field(raw,'host')),port:num(field(raw,'port')),database:str(field(raw,'database')),user:str(field(raw,'user')),ssl,readOnly:true};
+  return {id,name,driver,host:str(field(raw,'host')),port:num(field(raw,'port')),database:str(field(raw,'database')),user:str(field(raw,'user')),ssl,readOnly};
 }
 export type SidecarOptions = {binary:string; storage:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
 type Command = 'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
-  'db_schemas'|'db_tables'|'db_table_details'|'db_statements'|'db_execute'|'db_release_result'|'cancel_request';
+  'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
+  'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|TableRpcCommand;
 
 export class Sidecar {
   #client?: ReturnType<typeof createMessageConnection>;
@@ -156,7 +160,10 @@ export class Sidecar {
   async saveSource(source:Source) {
     return this.#queue(async()=>{
       const sources=await this.sources();
-      await this.#invoke('db_save_sources',{sources:[...sources.filter(x=>x.id!==source.id),source]});
+      const old=sources.find(x=>x.id===source.id);
+      if(old)await this.#invoke('db_disconnect',{id:source.id,wholeSource:true});
+      const next=old?sources.map(x=>x.id===source.id?source:x):[...sources,source];
+      await this.#invoke('db_save_sources',{sources:next});
     });
   }
   async removeSource(id:string) {
@@ -192,31 +199,60 @@ export class Sidecar {
     await this.start();
     return list(field(await this.#invoke('db_table_details',{id,schema,table}),'columns'),x=>column(x,'dataType'));
   }
-  async query(input:{id:string;text:string;from:number;to:number;maxRows:number},signal?:AbortSignal) {
+  async tableCommand(cmd:TableRpcCommand,args:Args):Promise<unknown> {
     await this.start();
-    const {id,text,from,to,maxRows}=input;
+    return this.#invoke(cmd,args,cmd==='db_table_page'||cmd==='db_apply_edits'?120_000:30_000);
+  }
+  nextRequestId() {return ++this.#request;}
+  async connected(id:string) {
+    if(!this.running)return false;
+    return list(await this.#invoke('db_connected'),str).includes(id);
+  }
+  async completionData(args:Args) {
+    const id=str(args.id);
+    if(!await this.connected(id))return null;
+    return this.#invoke('db_completion',{id});
+  }
+  async setManual(id:string,manual:boolean,console?:string) {
+    await this.start();
+    await (console?this.#invoke('db_set_console_manual_commit',{id,manual,console}):this.#invoke('db_set_manual_commit',{id,manual}));
+  }
+  async transaction(id:string,commit:boolean,console?:string) {
+    if(!this.running)throw new Error('The sidecar stopped and the transaction session was lost.');
+    await (console?this.#invoke('db_finish_console_transaction',{id,commit,console}):this.#invoke('db_finish_transaction',{id,commit}));
+  }
+  async releaseConsole(console:string,id:string) {
+    if(this.running)await this.#invoke('db_release_console',{console,id});
+  }
+  async disconnect(id:string) {
+    if(this.running)await this.#invoke('db_disconnect',{id,wholeSource:true});
+  }
+  async query(input:{id:string;text:string;from:number;to:number;maxRows:number;schema?:string;console?:string;manual?:boolean},signal?:AbortSignal) {
+    await this.start();
+    const {id,text,from,to,maxRows,console,schema,manual}=input;
     if (text.length>2_000_000) throw new Error('This SQL editor is too large (maximum 2 million characters).');
     const statements=list(await this.#invoke('db_statements',{id,text,from,to}),statement);
     if (statements.length>10) throw new Error('Select at most ten statements for a preview.');
     if (!statements.length || signal?.aborted) return [];
-    const request=++this.#request;
+    const request=this.nextRequestId();
     const cancel=()=>{void this.#invoke('cancel_request',{id:request}).catch(()=>{});};
     signal?.addEventListener('abort',cancel,{once:true});
     try {
-      const rows=Math.min(500,Math.max(1,Math.floor(maxRows)||200));
-      // Bound the total preview separately from per-query row limits.
-      const results:Outcome[]=[];
-      for (const sql of statements) {
-        if (signal?.aborted) break;
-        const data=await this.#invoke('db_execute',{request,id,statements:[sql],maxRows:rows,schema:null,cellLimit:512},120_000);
-        results.push(...list(data,outcome));
-        await this.#invoke('db_release_result',{id,statement:sql.text,schema:null}).catch(()=>{});
-        if (results.some(x=>x.kind==='error')) break;
+      const rows=Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/statements.length));
+      const data=await this.#invoke('db_execute',{
+        request,id,statements,maxRows:rows,schema:schema??null,cellLimit:512,
+        ...(console?{console,consoleManual:manual??null}:{})
+      },120_000);
+      return list(data,outcome);
+    } finally {
+      signal?.removeEventListener('abort',cancel);
+      if(this.running)for(const sql of statements) {
+        await this.#invoke('db_release_result',{id,statement:sql.text,schema:schema??null,...(console?{console}:{})}).catch(()=>{});
       }
-      return results;
-    } finally { signal?.removeEventListener('abort',cancel); }
+    }
   }
   get running(){return Boolean(this.#child);}
+  get revision(){return this.#generation;}
   dispose(){this.#disposed=true;this.close();}
   close() {
     const client=this.#client,child=this.#child;

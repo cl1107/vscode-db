@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict');
 const {test}=require('node:test');
 const {execFileSync}=require('node:child_process');
-const {mkdtemp,rm,readFile}=require('node:fs/promises');
+const {mkdtemp,rm,readFile,writeFile}=require('node:fs/promises');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const {Sidecar,oracleEndpoint}=require('../dist/sidecar.js');
@@ -58,6 +58,101 @@ test('official OpenIDEA: save, connect, browse, query, limit, read-only, restart
     assert.deepEqual(await engine.sources(),[]);
     const stored=await readFile(join(dir,'state','project','.openidea','data-sources.toml'),'utf8').catch(()=> '');
     assert.ok(!stored.includes('Fixture'));
+  }finally{
+    engine.dispose();
+    await new Promise(r=>setTimeout(r,100));
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('official OpenIDEA: SQLite manual transactions commit and roll back; cancellation interrupts an active query', {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:30_000},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'vscode-db-tx-'));
+  const file=join(dir,'fixture.sqlite');
+  execFileSync('sqlite3',[file,'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);']);
+  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const source={id:'transaction-sqlite',name:'Transaction fixture',driver:'sqlite',file,readOnly:false};
+  const query=(text,signal)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10},signal);
+  const externalRows=()=>execFileSync('sqlite3',[file,'SELECT COUNT(*) FROM items;'],{encoding:'utf8'}).trim();
+  try{
+    assert.equal(await engine.connected(source.id),false);
+    await engine.saveSource(source);
+    assert.equal(await engine.completionData({id:source.id}),null);
+    await engine.connect(source);
+    assert.equal(await engine.connected(source.id),true);
+    await engine.setManual(source.id,true);
+    assert.equal((await query("INSERT INTO items VALUES(1,'rollback');"))[0].kind,'affected');
+    assert.equal(externalRows(),'0');
+    await engine.transaction(source.id,false);
+    assert.equal(externalRows(),'0');
+    const affected=await query("INSERT INTO items VALUES(2,'commit');");
+    assert.equal(affected[0].count,1);
+    await engine.transaction(source.id,true);
+    assert.equal(externalRows(),'1');
+    await engine.setManual(source.id,false);
+    const abort=new AbortController();
+    const slow=query('WITH RECURSIVE counts(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM counts WHERE n < 1000000000) SELECT SUM(n) FROM counts;',abort.signal);
+    const timer=setTimeout(()=>abort.abort(),250);
+    try {await assert.rejects(slow,/cancel|interrupt/i);}
+    finally {clearTimeout(timer);}
+    assert.equal(engine.running,true);
+    assert.deepEqual((await query('SELECT 1;'))[0].grid.rows,[['1']]);
+  }finally{
+    engine.dispose();
+    await new Promise(r=>setTimeout(r,100));
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('disposable MySQL: validates credentials, browses metadata, and queries through the official sidecar', {skip:!process.env.OPENIDEA_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_MYSQL_PORT,timeout:45_000},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'vscode-db-mysql-'));
+  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const source={id:'fixture-mysql',name:'Disposable MySQL',driver:'mysql',host:'127.0.0.1',port:Number(process.env.VSCODE_DB_FIXTURE_MYSQL_PORT),database:'vscode_db_fixture',user:'vscode_fixture',ssl:'prefer',readOnly:false};
+  const pass=process.env.VSCODE_DB_FIXTURE_MYSQL_PASSWORD;
+  const query=(text)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10,schema:source.database});
+  try{
+    await assert.rejects(engine.test(source,'deliberately-incorrect'),/denied|password|authentication/i);
+    assert.match(await engine.test(source,pass),/mysql|\d+\./i);
+    await engine.saveSource(source);
+    await engine.connect(source,pass);
+    await query('CREATE TABLE items (id BIGINT PRIMARY KEY, name VARCHAR(40));');
+    await query("INSERT INTO items VALUES (9007199254740993,NULL);");
+    const result=await query('SELECT id,name FROM items;');
+    assert.deepEqual(result[0].grid.rows,[['9007199254740993',null]]);
+    assert.ok((await engine.schemas(source.id)).includes(source.database));
+    assert.ok((await engine.tables(source.id,source.database)).some(x=>x.name==='items'));
+    assert.deepEqual((await engine.columns(source.id,source.database,'items')).map(x=>x.name),['id','name']);
+  }finally{
+    engine.dispose();
+    await new Promise(r=>setTimeout(r,100));
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('disposable Oracle: service name, ADDRESS_LIST descriptor, TNS alias, query and metadata', {skip:!process.env.OPENIDEA_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_ORACLE_PORT,timeout:70_000},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'vscode-db-oracle-'));
+  const port=Number(process.env.VSCODE_DB_FIXTURE_ORACLE_PORT);
+  const descriptor=`(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=${port})))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))`;
+  await writeFile(join(dir,'tnsnames.ora'),`DB_FIXTURE = ${descriptor}\n`);
+  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state'),tnsAdmin:dir});
+  const source={id:'fixture-oracle',name:'Disposable Oracle',driver:'oracle',host:'127.0.0.1',port,database:'FREEPDB1',user:'VSCODE_FIXTURE',ssl:'prefer',readOnly:false};
+  const pass=process.env.VSCODE_DB_FIXTURE_ORACLE_PASSWORD;
+  const query=(text)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10});
+  try{
+    for(const candidate of [source,{...source,host:'',database:descriptor},{...source,host:'',database:'DB_FIXTURE'}]){
+      assert.match(await engine.test(candidate,pass),/oracle|connected/i);
+    }
+    await engine.saveSource(source);
+    await engine.connect(source,pass);
+    const create=await query('CREATE TABLE VSCODE_DB_SAMPLE (ID NUMBER(20) PRIMARY KEY, LABEL VARCHAR2(40));');
+    assert.notEqual(create[0].kind,'error',JSON.stringify(create));
+    const insert=await query('INSERT INTO VSCODE_DB_SAMPLE VALUES (9007199254740993,NULL);');
+    assert.equal(insert[0].kind,'affected',JSON.stringify(insert));
+    const result=await query('SELECT ID,LABEL FROM VSCODE_DB_SAMPLE;');
+    assert.deepEqual(result[0].grid.rows,[['9007199254740993',null]]);
+    const schema='VSCODE_FIXTURE';
+    assert.ok((await engine.schemas(source.id)).includes(schema));
+    assert.ok((await engine.tables(source.id,schema)).some(x=>x.name==='VSCODE_DB_SAMPLE'));
+    assert.deepEqual((await engine.columns(source.id,schema,'VSCODE_DB_SAMPLE')).map(x=>x.name),['ID','LABEL']);
   }finally{
     engine.dispose();
     await new Promise(r=>setTimeout(r,100));

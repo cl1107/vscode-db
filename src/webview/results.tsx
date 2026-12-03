@@ -11,7 +11,8 @@ function Results({source,outcomes}:{source:string;outcomes:Outcome[]}) {
     <header><strong>SQL results</strong><span>{source}</span></header>
     {outcomes.length>1&&<nav aria-label="Statement results">{outcomes.map((_,i)=><button type="button" key={i} aria-pressed={position===i} onClick={()=>select(i)}>Statement {i+1}</button>)}</nav>}
     <details><summary>SQL statement</summary><pre>{result.sql}</pre></details>
-    {result.kind==='error'?<p className="error" role="alert">{result.message}</p>:<>
+    {result.kind==='error'?<p className="error" role="alert">{result.message}</p>:result.kind==='affected'?
+      <p className="summary">{result.count} rows affected · {Math.round(result.elapsedMs)} ms</p>:<>
       <p className="summary">{result.grid.rows.length} rows · {Math.round(result.grid.elapsedMs)} ms
       {result.grid.hasMore&&' · preview limit reached'}{result.grid.truncated>0&&` · ${result.grid.truncated} clipped cells`}</p>
       <section className="grid" aria-label="Query data" tabIndex={0}>

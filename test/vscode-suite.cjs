@@ -24,6 +24,35 @@ exports.run=async()=>{
     const [schema]=(await api.provider.getChildren(root)).filter(x=>x.schema==='main');
     const [table]=(await api.provider.getChildren(schema)).filter(x=>x.table==='test_rows');
     assert.equal((await api.provider.getChildren(table))[0].name,'value');
+    await vscode.commands.executeCommand('vscode-db.edit',root);
+    const findWebview=label=>vscode.window.tabGroups.all.flatMap(g=>g.tabs).find(t=>t.label===label&&t.input instanceof vscode.TabInputWebview);
+    const findSoon=async label=>{
+      for(let i=0;i<100;i++){
+        const hit=findWebview(label);if(hit)return hit;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      throw new Error('Expected VS Code Webview: '+label);
+    };
+    await vscode.window.tabGroups.close(await findSoon('Edit Connection'));
+    await vscode.commands.executeCommand('vscode-db.newConsole',schema);
+    const consoleEditor=vscode.window.activeTextEditor;
+    assert.equal(consoleEditor.document.languageId,'sql');
+    assert.equal(api.sql.get(consoleEditor.document).sourceId,source.id);
+    assert.equal(api.sql.get(consoleEditor.document).schema,'main');
+    await consoleEditor.edit(builder=>builder.insert(consoleEditor.selection.active,'SELECT t.val FROM test_rows t;'));
+    const at=consoleEditor.document.positionAt(consoleEditor.document.getText().indexOf('t.val')+5);
+    const completions=await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',consoleEditor.document.uri,at);
+    assert.ok(completions.items.some(item=>item.label==='value'||item.label.label==='value'),
+      'Connected schema completion should offer the real table column: '+JSON.stringify(completions.items.map(item=>item.label)));
+    consoleEditor.selection=new vscode.Selection(new vscode.Position(2,0),new vscode.Position(2,0));
+    await consoleEditor.edit(builder=>builder.replace(consoleEditor.document.lineAt(2).range,'SELECT value,NULL FROM test_rows;'));
+    await vscode.commands.executeCommand('vscode-db.query');
+    await findSoon('SQL Results');
+    await vscode.commands.executeCommand('vscode-db.openTable',table);
+    await findSoon('test_rows');
+    await vscode.commands.executeCommand('vscode-db.tableDdl',table);
+    assert.match(vscode.window.activeTextEditor.document.getText(),/CREATE TABLE.*test_rows/i);
+
     const text='SELECT value, NULL FROM test_rows;';
     const data=await db.query({id:source.id,text,from:0,to:text.length,maxRows:20});
     assert.deepEqual(data[0].grid.rows,[['9007199254740993',null]]);
@@ -32,7 +61,7 @@ exports.run=async()=>{
     const deadline=Date.now()+5000;
     while(!hasResults()&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
     assert.ok(hasResults(),'Results Webview tab did not open.');
-    console.log('Extension Development Host: sidecar command, Connections tree, real SQLite and results Webview passed.');
+    console.log('Extension Development Host: connection editor, bound SQL console, metadata completion, SQL result, table Webview and DDL passed.');
   }finally{
     db?.dispose();
     await rm(dir,{recursive:true,force:true});

@@ -5,6 +5,20 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: disposable-root-ci
+          MYSQL_DATABASE: vscode_db_fixture
+          MYSQL_USER: vscode_fixture
+          MYSQL_PASSWORD: disposable-fixture-ci
+        ports: [33217:3306]
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=24
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,8 +32,43 @@ jobs:
           npm run sidecar:install
           echo "OPENIDEA_SERVER_BINARY=$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" >> "$GITHUB_ENV"
       - run: npm test
+        env:
+          VSCODE_DB_FIXTURE_MYSQL_PORT: 33217
+          VSCODE_DB_FIXTURE_MYSQL_PASSWORD: disposable-fixture-ci
       - run: npm run package
       - uses: actions/upload-artifact@v4
         with:
           name: vscode-db-vsix
           path: '*.vsix'
+  oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: RootFixture-Oracle-95
+          APP_USER: VSCODE_FIXTURE
+          APP_USER_PASSWORD: Fixture-Oracle-95
+        ports: [33218:1521]
+        options: >-
+          --health-cmd=healthcheck.sh
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Test Oracle service name, descriptor and TNS alias
+        env:
+          VSCODE_DB_FIXTURE_ORACLE_PORT: 33218
+          VSCODE_DB_FIXTURE_ORACLE_PASSWORD: Fixture-Oracle-95
+        run: |
+          npm run sidecar:install
+          npm run build
+          OPENIDEA_SERVER_BINARY="$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" \
+            node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs
