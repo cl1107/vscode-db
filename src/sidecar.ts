@@ -99,6 +99,7 @@ export class Sidecar {
   #request=0;
   #generation=0;
   #disposed=false;
+  #exiting?:Promise<void>;
   #mutation:Promise<unknown>=Promise.resolve();
   constructor(private readonly options:SidecarOptions) {}
 
@@ -254,6 +255,7 @@ export class Sidecar {
   get running(){return Boolean(this.#child);}
   get revision(){return this.#generation;}
   dispose(){this.#disposed=true;this.close();}
+  async stop(){this.dispose();await this.#exiting;}
   close() {
     const client=this.#client,child=this.#child;
     this.#client=undefined;this.#child=undefined;this.#ready=undefined;
@@ -261,9 +263,11 @@ export class Sidecar {
     client?.dispose();
     if (child && child.exitCode===null && child.signalCode===null) {
       child.stdin?.end();
-      const timer=setTimeout(()=>{if(child.exitCode===null && child.signalCode===null)child.kill('SIGKILL');},2500);
-      timer.unref();
-      child.once('exit',()=>clearTimeout(timer));
+      this.#exiting=new Promise(resolve=>{
+        const timer=setTimeout(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');},2500);
+        timer.unref();
+        child.once('close',()=>{clearTimeout(timer);resolve();});
+      });
     }
   }
 }

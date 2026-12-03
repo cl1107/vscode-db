@@ -21,6 +21,9 @@ exports.run=async()=>{
     await db.saveSource(source);
     const [root]=await api.provider.getChildren();
     assert.equal(api.provider.getTreeItem(root).label,'VS Code fixture');
+    const revision=db.revision;
+    assert.equal(await vscode.commands.executeCommand('vscode-db.testConnection',root),true);
+    assert.equal(db.revision,revision,'Testing a connection must not reset the editing sidecar');
     const [schema]=(await api.provider.getChildren(root)).filter(x=>x.schema==='main');
     const [table]=(await api.provider.getChildren(schema)).filter(x=>x.table==='test_rows');
     assert.equal((await api.provider.getChildren(table))[0].name,'value');

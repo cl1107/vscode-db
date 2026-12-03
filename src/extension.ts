@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
-import {homedir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
+import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Sidecar,VERSION,type Source,type Outcome} from './sidecar';
 import {openConnectionEditor} from './connections';
@@ -39,13 +40,29 @@ export function activate(context:vscode.ExtensionContext) {
   const bar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
   bar.command='vscode-db.bindConnection';
   context.subscriptions.push(refresh,output,bar,{dispose:()=>{activeQuery?.abort();sidecar?.dispose();}});
-  const engine=()=> {
-    if(!vscode.workspace.isTrusted) throw new Error('VS Code DB is unavailable in Restricted Mode.');
-    return sidecar??=new Sidecar({
+  const newSidecar=(storage:string)=>{
+    if(!vscode.workspace.isTrusted)throw new Error('VS Code DB is unavailable in Restricted Mode.');
+    return new Sidecar({
       binary:settings().get<string>('serverPath')?.trim()||defaultBinary(),
-      storage:context.globalStorageUri.fsPath,
+      storage,
       tnsAdmin:settings().get<string>('oracleTnsAdmin')?.trim()
     });
+  };
+  const engine=()=>sidecar??=newSidecar(context.globalStorageUri.fsPath);
+  const testCandidate=async(source:Source,pass?:string)=>{
+    const temp=await mkdtemp(join(tmpdir(),'vscode-db-connection-'));
+    let probe:Sidecar|undefined;
+    try{
+      probe=newSidecar(temp);
+      const secret=pass===undefined?await password(source):pass;
+      try{return await probe.test(source,secret);}catch(error){
+        const detail=errorText(error);
+        throw new Error(secret?detail.split(secret).join('••••••'):detail);
+      }
+    }finally{
+      await probe?.stop();
+      await rm(temp,{recursive:true,force:true});
+    }
   };
   const syncSources=async ()=>{
     const values=await engine().sources();
@@ -157,13 +174,7 @@ export function activate(context:vscode.ExtensionContext) {
   };
   const connectionEditor=(source?:Source)=>openConnectionEditor(context,{
     source,
-    test:async(candidate,pass)=>{
-      const secret=pass===undefined?await password(candidate):pass;
-      try{return await engine().test(candidate,secret);}catch(error){
-        const detail=errorText(error);
-        throw new Error(secret?detail.split(secret).join('••••••'):detail);
-      }
-    },
+    test:testCandidate,
     save:async(candidate,pass)=>{
       if(activeQuery)throw new Error('Wait for the current query to finish.');
       requireNoManual(candidate.id);
@@ -199,8 +210,9 @@ export function activate(context:vscode.ExtensionContext) {
   });
   register('testConnection',async node=>{
     const source=await pickSource(node);if(!source)return;
-    const version=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Testing ${source.name}`},async()=>engine().test(source,await password(source)));
+    const version=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Testing ${source.name}`},()=>testCandidate(source));
     void vscode.window.showInformationMessage(`VS Code DB: ${source.name} connected (${version}).`);
+    return true;
   });
   register('check',async()=>{
     await engine().start();await syncSources();refresh.fire(undefined);updateBar();
