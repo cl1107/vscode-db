@@ -40,7 +40,7 @@ export class ResultWorkbench implements vscode.Disposable {
     view.runId=run.id;view.statement=0;view.page=0;
     view.pageSize=Math.min(500,Math.max(1,Math.floor(pageSize)||100));
     view.panel.reveal(undefined,true);
-    void this.#publish(view);
+    void this.#publish(view).catch(()=>{});
   }
   #create(owner:string,label:string,pageSize:number) {
     const dist=vscode.Uri.joinPath(this.context.extensionUri,'dist');

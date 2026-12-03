@@ -65,3 +65,61 @@ test('official sidecar captures SQL only once, reports both row and cell caps, a
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('result workspace isolates documents, preserves pinned runs, and exports the selected snapshot',async()=>{
+  const fixture=await mkdtemp(join(tmpdir(),'vscode-db-workbench-'));
+  const {readFile}=require('node:fs/promises');
+  const {buildSync}=require('esbuild');
+  const {resolve}=require('node:path');
+  const code=buildSync({
+    entryPoints:[resolve(__dirname,'../src/results.ts')],bundle:true,platform:'node',format:'cjs',
+    external:['vscode'],write:false
+  }).outputFiles[0].text;
+  const panels=[],toasts=[];
+  const uri=(fsPath)=>({scheme:'file',fsPath,toString:()=>fsPath});
+  const fake={
+    Uri:{file:uri,joinPath:(base,file)=>uri(join(base.fsPath,file))},
+    ViewColumn:{Beside:-2},ProgressLocation:{Notification:15},
+    window:{
+      createWebviewPanel(_type,label){
+        let received,disposer;
+        const messages=[];
+        const panel={label,messages,reveal(){},dispose(){disposer?.();},onDidDispose(fn){disposer=fn;return {dispose(){}};},send:x=>received?.(x),
+          webview:{cspSource:'fake:',asWebviewUri:x=>x,onDidReceiveMessage(fn){received=fn;return {dispose(){}};},async postMessage(x){messages.push(x);return true;}}};
+        panels.push(panel);return panel;
+      },
+      async showWarningMessage(_text,_opts,yes){return yes;},
+      async showSaveDialog(){return uri(join(fixture,'test.csv'));},
+      async withProgress(_opts,fn){return fn({},{isCancellationRequested:false});},
+      showInformationMessage(message){toasts.push(message);}
+    }
+  };
+  const mod={exports:{}};
+  new Function('module','exports','require',code)(mod,mod.exports,name=>name==='vscode'?fake:require(name));
+  const view=new mod.exports.ResultWorkbench({extensionUri:uri(fixture)});
+  const getState=panel=>panel.messages.filter(x=>x.kind==='state').at(-1);
+  const until=async fn=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}assert.fail('Workbench did not update');};
+  const outcome=(text)=>[{kind:'rows',sql:'SELECT fixture',grid:{...sample,rows:[[text],['second']],hasMore:false,truncated:0,cutCells:[]}}];
+  try{
+    view.show('a','same.sql','one',outcome('first-A'),1);
+    const first=panels[0],id=getState(first).runId;
+    first.send({kind:'pin',runId:id});
+    await until(()=>getState(first).runs[0].pinned);
+    view.show('b','same.sql','two',outcome('first-B'),1);
+    view.show('a','same.sql','one',outcome('new-A'),1);
+    assert.equal(panels.length,2);
+    assert.equal(getState(panels[1]).detail.rows[0][0].value,'first-B');
+    assert.deepEqual(getState(first).runs.map(x=>x.id).slice(1),[id]);
+    first.send({kind:'run',id});
+    await until(()=>getState(first).runId===id);
+    assert.equal(getState(first).detail.rows[0][0].value,'first-A');
+    first.send({kind:'page',runId:id,statement:0,direction:'next'});
+    await until(()=>getState(first).detail.index===1);
+    assert.equal(getState(first).detail.rows[0][0].value,'second');
+    first.send({kind:'csv',runId:id,statement:0,scope:'capture'});
+    await until(()=>toasts.length===1);
+    assert.equal(await readFile(join(fixture,'test.csv'),'utf8'),'"field"\r\n"first-A"\r\n"second"\r\n');
+  }finally{
+    view.dispose();await rm(fixture,{recursive:true,force:true});
+  }
+});

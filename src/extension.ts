@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import {randomUUID} from 'node:crypto';
 import {basename,join} from 'node:path';
 import {homedir,tmpdir} from 'node:os';
 import {mkdtemp,rm} from 'node:fs/promises';
@@ -39,6 +40,7 @@ export function activate(context:vscode.ExtensionContext) {
   const output=vscode.window.createOutputChannel('VS Code DB');
   const sql=new SqlContexts(context);
   const workbench=new ResultWorkbench(context);
+  const untitledResults=new WeakMap<vscode.TextDocument,string>();
   context.subscriptions.push(workbench);
   const manual=new Map<string,Manual>();
   const known=new Map<string,Source>();
@@ -344,7 +346,14 @@ export function activate(context:vscode.ExtensionContext) {
             .catch(error=>{if(abort.signal.aborted)return [];throw error;});
         } finally {cancel.dispose();}
       });
-      if(outcomes.length)workbench.show(document.uri.toString(),basename(document.fileName)||'SQL',source.name,outcomes,maxRows);
+      if(outcomes.length){
+        let owner=document.uri.toString();
+        if(document.isUntitled){
+          owner=untitledResults.get(document)??randomUUID();
+          untitledResults.set(document,owner);
+        }
+        workbench.show(owner,basename(document.fileName)||'SQL',source.name,outcomes,maxRows);
+      }
       else if(abort.signal.aborted)void vscode.window.showInformationMessage('VS Code DB: Query cancelled.');
       else void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');
     } finally {activeQuery=undefined;updateBar();}
@@ -399,6 +408,7 @@ export function activate(context:vscode.ExtensionContext) {
     vscode.window.onDidChangeActiveTextEditor(updateBar),
     vscode.workspace.onDidCloseTextDocument(document=>{
       const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
+      if(document.isUntitled)sql.forgetTemporary(document);
       if(!binding?.console||src?.driver!=='postgres'||!sidecar?.running)return;
       manual.delete(txKey(src,binding));
       void sidecar.releaseConsole(binding.console,src.id).catch(report);

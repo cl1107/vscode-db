@@ -9,6 +9,7 @@ export class SqlContexts {
     for(const [key,value] of ext.globalState.get<[string,SqlBinding][]>('db.sqlBindings',[]))this.bindings.set(key,value);
   }
   get(document:vscode.TextDocument){return this.bindings.get(document.uri.toString());}
+  forgetTemporary(document:vscode.TextDocument){if(document.isUntitled)this.bindings.delete(document.uri.toString());}
   private save() {
     const all=[...this.bindings].filter(([key])=>!key.startsWith('untitled:')).slice(-500);
     return this.ext.globalState.update('db.sqlBindings',all);
