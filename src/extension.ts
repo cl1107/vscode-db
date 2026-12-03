@@ -1,19 +1,22 @@
 import * as vscode from 'vscode';
-import {randomBytes} from 'node:crypto';
+import {basename,join} from 'node:path';
 import {homedir,tmpdir} from 'node:os';
 import {mkdtemp,rm} from 'node:fs/promises';
-import {join} from 'node:path';
 import {Sidecar,VERSION,type Source,type Outcome} from './sidecar';
 import {openConnectionEditor} from './connections';
 import {openTable,showTableDdl} from './table';
 import {registerSqlCompletion} from './completion';
 import {SqlContexts,type SqlBinding} from './sql-context';
+import {isObjectDocument,openObjectDocument,schemaObjectNodes,tableObjectNodes,type ObjectNode} from './objects';
+import {ResultWorkbench} from './results';
 
 type Node =
   {kind:'source';source:Source} |
   {kind:'schema';source:Source;schema:string} |
   {kind:'table';source:Source;schema:string;table:string;tableKind:string} |
-  {kind:'column';name:string;dataType:string};
+  {kind:'column';name:string;dataType:string} |
+  {kind:'schemaObjects';source:Source;schema:string} |
+  {kind:'tableObjects';source:Source;schema:string;table:string} | ObjectNode;
 type SqlTarget={source:Source;binding:SqlBinding};
 type Manual={sidecar:Sidecar;revision:number;source:Source;console?:string};
 const labels={oracle:'Oracle',sqlite:'SQLite',postgres:'PostgreSQL',mysql:'MySQL / MariaDB'};
@@ -35,6 +38,8 @@ export function activate(context:vscode.ExtensionContext) {
   const refresh=new vscode.EventEmitter<Node|undefined>();
   const output=vscode.window.createOutputChannel('VS Code DB');
   const sql=new SqlContexts(context);
+  const workbench=new ResultWorkbench(context);
+  context.subscriptions.push(workbench);
   const manual=new Map<string,Manual>();
   const known=new Map<string,Source>();
   const bar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
@@ -95,6 +100,22 @@ export function activate(context:vscode.ExtensionContext) {
           item.command={command:'vscode-db.openTable',title:'Open Data',arguments:[node]};
           return item;
         }
+        case 'schemaObjects':
+        case 'tableObjects':{
+          const item=new vscode.TreeItem('Database Objects',vscode.TreeItemCollapsibleState.Collapsed);
+          item.id=JSON.stringify([node.kind,node.source.id,node.schema,node.kind==='tableObjects'?node.table:'']);
+          item.iconPath=new vscode.ThemeIcon('symbol-namespace');return item;
+        }
+        case 'objectGroup':{
+          const item=new vscode.TreeItem(node.label,vscode.TreeItemCollapsibleState.Collapsed);
+          item.id=node.id;item.iconPath=new vscode.ThemeIcon(node.icon);return item;
+        }
+        case 'catalogObject':{
+          const item=new vscode.TreeItem(node.label);
+          item.id=node.id;item.iconPath=new vscode.ThemeIcon(node.icon);item.description=node.detail;item.contextValue='vscodeDbObject';
+          item.command={command:'vscode-db.openObject',title:'View Object Definition',arguments:[node]};
+          return item;
+        }
         case 'column':{
           const item=new vscode.TreeItem(node.name);
           item.description=node.dataType;item.iconPath=new vscode.ThemeIcon('symbol-field');return item;
@@ -107,8 +128,18 @@ export function activate(context:vscode.ExtensionContext) {
         if(!node)return (await syncSources()).map(source=>({kind:'source',source}));
         switch(node.kind) {
           case 'source':await connect(node.source,db);return (await db.schemas(node.source.id)).map(schema=>({kind:'schema',source:node.source,schema}));
-          case 'schema':return (await db.tables(node.source.id,node.schema)).map(x=>({kind:'table',source:node.source,schema:node.schema,table:x.name,tableKind:x.kind}));
-          case 'table':return (await db.columns(node.source.id,node.schema,node.table)).map(x=>({kind:'column',name:x.name,dataType:x.typeName}));
+          case 'schema':return [
+            ...(node.source.driver==='sqlite'?[]:[{kind:'schemaObjects',source:node.source,schema:node.schema} as const]),
+            ...(await db.tables(node.source.id,node.schema)).map(x=>({kind:'table' as const,source:node.source,schema:node.schema,table:x.name,tableKind:x.kind}))
+          ];
+          case 'table':return [
+            ...(await db.columns(node.source.id,node.schema,node.table)).map(x=>({kind:'column' as const,name:x.name,dataType:x.typeName})),
+            {kind:'tableObjects',source:node.source,schema:node.schema,table:node.table}
+          ];
+          case 'schemaObjects':return schemaObjectNodes(db,{id:node.source.id,schema:node.schema});
+          case 'tableObjects':return tableObjectNodes(db,{id:node.source.id,schema:node.schema,table:node.table});
+          case 'objectGroup':return node.children;
+          case 'catalogObject':
           case 'column':return [];
         }
       }catch(error){output.appendLine(`Tree unavailable: ${errorText(error)}`);throw new Error(errorText(error));}
@@ -130,7 +161,7 @@ export function activate(context:vscode.ExtensionContext) {
   };
   function updateBar() {
     const doc=vscode.window.activeTextEditor?.document;
-    if(!doc||doc.languageId!=='sql'){bar.hide();return;}
+    if(!doc||doc.languageId!=='sql'||isObjectDocument(doc)){bar.hide();return;}
     const binding=sql.get(doc);
     const src=binding?known.get(binding.sourceId):undefined;
     const pending=binding&&src&&manual.has(txKey(src,binding));
@@ -241,7 +272,7 @@ export function activate(context:vscode.ExtensionContext) {
   });
   register('bindConnection',async node=>{
     const document=vscode.window.activeTextEditor?.document;
-    if(!document)throw new Error('Open a SQL editor first.');
+    if(!document||isObjectDocument(document))throw new Error('Open an editable SQL editor first.');
     const old=sql.get(document);
     const src=old&&known.get(old.sourceId);
     if(src&&old&&manual.has(txKey(src,old)))throw new Error('Finish the current manual transaction before rebinding.');
@@ -257,10 +288,38 @@ export function activate(context:vscode.ExtensionContext) {
     const db=engine();await connect(node.source,db);
     await showTableDdl({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind});
   });
+  register('openObject',async node=>{
+    if(node?.kind!=='catalogObject')return;
+    const db=engine();
+    if(node.definition.kind==='ddl'){
+      const {id}=node.definition.address;
+      const source=(await syncSources()).find(x=>x.id===id);
+      if(!source)throw new Error('This connection was removed.');
+      await connect(source,db);
+    }
+    await openObjectDocument(context,db,node);
+  });
+  register('queryHistory',async node=>{
+    const source=await pickSource(node);if(!source)return;
+    const history=await engine().history(source.id);
+    if(!history.length){void vscode.window.showInformationMessage('VS Code DB: No saved SQL for this connection.');return;}
+    const selected=await vscode.window.showQuickPick(history.map(entry=>({
+      label:entry.text.replace(/\s+/g,' ').trim().slice(0,110)||'SQL',
+      description:new Date(entry.time).toLocaleString(),
+      detail:entry.text.slice(0,1800),entry
+    })),{
+      title:`Query History · ${source.name}`,matchOnDetail:true,
+      placeHolder:'Search statements. Selecting one opens it without executing.'
+    });
+    if(!selected)return;
+    const document=await vscode.workspace.openTextDocument({language:'sql',content:selected.entry.text});
+    await sql.bind(document,source);
+    await vscode.window.showTextDocument(document,{preview:false});
+  });
   register('query',async()=>{
     if(activeQuery)throw new Error('A query is already running in this window.');
     const editor=vscode.window.activeTextEditor;
-    if(!editor)throw new Error('Open a SQL editor first.');
+    if(!editor||isObjectDocument(editor.document))throw new Error('Open an editable SQL editor first.');
     const {document,selection}=editor;
     const text=document.getText(),from=document.offsetAt(selection.start),to=document.offsetAt(selection.end);
     const abort=new AbortController();
@@ -278,11 +337,14 @@ export function activate(context:vscode.ExtensionContext) {
           if(abort.signal.aborted)return [];
           if(tx)validManual(txKey(source,binding),db);
           const console=source.driver==='postgres'?binding.console:undefined;
-          return await db.query({id:source.id,text,from,to,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined},abort.signal)
+          return await db.query({
+            id:source.id,text,from,to,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined,
+            capture:{rows:settings().get<number>('captureRows',1000),cellUnits:settings().get<number>('captureCellUnits',32768)}
+          },abort.signal)
             .catch(error=>{if(abort.signal.aborted)return [];throw error;});
         } finally {cancel.dispose();}
       });
-      if(outcomes.length)showResults(context,source.name,outcomes);
+      if(outcomes.length)workbench.show(document.uri.toString(),basename(document.fileName)||'SQL',source.name,outcomes,maxRows);
       else if(abort.signal.aborted)void vscode.window.showInformationMessage('VS Code DB: Query cancelled.');
       else void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');
     } finally {activeQuery=undefined;updateBar();}
@@ -291,7 +353,7 @@ export function activate(context:vscode.ExtensionContext) {
   const requireTarget=async()=>{
     if(activeQuery)throw new Error('Wait for the current query to finish.');
     const document=vscode.window.activeTextEditor?.document;
-    if(!document)throw new Error('Open a SQL console first.');
+    if(!document||isObjectDocument(document))throw new Error('Open a SQL console first.');
     return pickTarget(document);
   };
   register('toggleManualCommit',async()=>{
@@ -348,24 +410,5 @@ export function activate(context:vscode.ExtensionContext) {
     })
   );
   updateBar();
-  return {engine,provider,sql,showResults:(source:string,outcomes:Outcome[])=>showResults(context,source,outcomes)};
-}
-
-let resultPanel:vscode.WebviewPanel|undefined;
-function showResults(context:vscode.ExtensionContext,source:string,outcomes:Outcome[]) {
-  const dist=vscode.Uri.joinPath(context.extensionUri,'dist');
-  if(!resultPanel){
-    const panel=vscode.window.createWebviewPanel('vscode-db.results','SQL Results',vscode.ViewColumn.Beside,{enableScripts:true,localResourceRoots:[dist]});
-    resultPanel=panel;
-    context.subscriptions.push(panel,panel.onDidDispose(()=>{if(resultPanel===panel)resultPanel=undefined;}));
-  }
-  const panel=resultPanel;
-  panel.reveal(undefined,true);
-  const nonce=randomBytes(24).toString('base64');
-  const js=panel.webview.asWebviewUri(vscode.Uri.joinPath(dist,'results.js'));
-  const css=panel.webview.asWebviewUri(vscode.Uri.joinPath(dist,'results.css'));
-  const json=JSON.stringify({source,outcomes}).replace(/</g,'\\u003c');
-  panel.webview.html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="${css}"><title>SQL results</title></head><body><div id="root"></div><script id="payload" type="application/json" nonce="${nonce}">${json}</script><script nonce="${nonce}" src="${js}" defer></script></body></html>`;
+  return {engine,provider,sql,showResults:(source:string,outcomes:Outcome[])=>workbench.show('integration-fixture','SQL Results',source,outcomes)};
 }

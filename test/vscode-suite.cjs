@@ -16,7 +16,7 @@ exports.run=async()=>{
     assert.equal(await vscode.commands.executeCommand('vscode-db.check'),true);
     db=api.engine();
     const file=join(dir,'data.sqlite');
-    execFileSync('sqlite3',[file,'CREATE TABLE test_rows (value INTEGER); INSERT INTO test_rows VALUES(9007199254740993);']);
+    execFileSync('sqlite3',[file,'CREATE TABLE test_rows (value INTEGER PRIMARY KEY); INSERT INTO test_rows VALUES(9007199254740993);']);
     const source={id:'host-fixture',name:'VS Code fixture',driver:'sqlite',file,readOnly:true};
     await db.saveSource(source);
     const [root]=await api.provider.getChildren();
@@ -50,7 +50,14 @@ exports.run=async()=>{
     consoleEditor.selection=new vscode.Selection(new vscode.Position(2,0),new vscode.Position(2,0));
     await consoleEditor.edit(builder=>builder.replace(consoleEditor.document.lineAt(2).range,'SELECT value,NULL FROM test_rows;'));
     await vscode.commands.executeCommand('vscode-db.query');
-    await findSoon('SQL Results');
+    await findSoon(consoleEditor.document.fileName.split(/[\\/]/).at(-1)+' · SQL Results');
+    const tableObjects=(await api.provider.getChildren(table)).find(x=>x.kind==='tableObjects');
+    assert.ok(tableObjects);
+    const constraints=(await api.provider.getChildren(tableObjects)).find(x=>x.label==='Constraints');
+    const key=(await api.provider.getChildren(constraints))[0];
+    assert.ok(key?.label);
+    await vscode.commands.executeCommand('vscode-db.openObject',key);
+    assert.equal(vscode.window.activeTextEditor.document.uri.scheme,'vscode-db-definition');
     await vscode.commands.executeCommand('vscode-db.openTable',table);
     await findSoon('test_rows');
     await vscode.commands.executeCommand('vscode-db.tableDdl',table);

@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "cl1107",
   "private": true,
   "engines": {
@@ -105,6 +105,15 @@
       {
         "command": "vscode-db.rollback",
         "title": "VS Code DB: Roll Back SQL Transaction"
+      },
+      {
+        "command": "vscode-db.queryHistory",
+        "title": "VS Code DB: Browse Query History",
+        "icon": "$(history)"
+      },
+      {
+        "command": "vscode-db.openObject",
+        "title": "VS Code DB: View Object Definition"
       }
     ],
     "keybindings": [
@@ -180,6 +189,16 @@
           "command": "vscode-db.remove",
           "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
           "group": "connection@3"
+        },
+        {
+          "command": "vscode-db.queryHistory",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "group": "connection@0"
+        },
+        {
+          "command": "vscode-db.openObject",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbObject",
+          "group": "navigation@1"
         }
       ],
       "editor/title": [
@@ -212,7 +231,21 @@
           "minimum": 1,
           "maximum": 500,
           "default": 200,
-          "description": "Maximum preview rows per SQL statement."
+          "description": "Rows shown per page of a captured query result."
+        },
+        "vscode-db.captureRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000,
+          "default": 1000,
+          "description": "Rows to capture per SQL statement without rerunning it. Multi-statement runs share a 5000 row budget."
+        },
+        "vscode-db.captureCellUnits": {
+          "type": "integer",
+          "minimum": 512,
+          "maximum": 262144,
+          "default": 32768,
+          "description": "Maximum UTF-16 units captured per query cell. Cells above the cap only show a prefix; no query is automatically rerun."
         }
       }
     }

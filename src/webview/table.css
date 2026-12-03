@@ -20,3 +20,5 @@ thead button{padding:0;background:none;color:inherit;border:none;white-space:now
 .changed{outline:1px solid var(--vscode-gitDecoration-modifiedResourceForeground);background:var(--vscode-editor-findMatchHighlightBackground)}
 .error{color:var(--vscode-errorForeground)}
 .deleted{opacity:.65;text-decoration:line-through}
+td[data-selected=true]{background:var(--vscode-editor-selectionBackground)}
+td:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:-1px}

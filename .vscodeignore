@@ -9,3 +9,4 @@ build.mjs
 package-lock.json
 node_modules/**
 dist/sidecar.js
+dist/result-model.js

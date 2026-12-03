@@ -2,6 +2,7 @@ import {spawn} from 'node:child_process';
 import {access, mkdir, realpath} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {isAbsolute, join} from 'node:path';
+import {Transform, type TransformCallback} from 'node:stream';
 import {createMessageConnection, StreamMessageReader, StreamMessageWriter} from 'vscode-jsonrpc/node';
 
 export const VERSION = '0.1.57';
@@ -30,8 +31,10 @@ export function oracleEndpoint(value:string,mode:'service'|'alias',host='localho
   return {host:address,port,database};
 }
 export type Column = {name:string; typeName:string};
-export type Grid = {columns:Column[]; rows:(string|null)[][]; hasMore:boolean; elapsedMs:number; truncated:number};
+export type CutCell={row:number;column:number;length:number};
+export type Grid = {columns:Column[]; rows:(string|null)[][]; hasMore:boolean; elapsedMs:number; truncated:number; cutCells:CutCell[]};
 export type Outcome = {kind:'rows'; sql:string; grid:Grid} | {kind:'affected'; sql:string; count:number; elapsedMs:number} | {kind:'error'; sql:string; message:string};
+export type ObjectRpcCommand = 'db_table_details'|'db_schema_objects'|'db_object_ddl';
 export type TableRpcCommand = 'db_table_page'|'db_apply_edits'|'db_ddl'|'db_table_details'|'cancel_request';
 type Statement = {text:string; from:number; to:number};
 
@@ -74,8 +77,9 @@ function outcome(x:unknown):Outcome {
   const columns=list(field(raw,'columns'),column);
   const rows=list(field(raw,'rows'), row => list(row, cell => cell === null ? null : str(cell)));
   if (rows.some(row=>row.length!==columns.length)) throw new Error('Unexpected OpenIDEA response: row width mismatch.');
-  const truncated=field(raw,'truncated');
-  return {kind:'rows',sql,grid:{columns,rows,hasMore:flag(field(raw,'hasMore')),elapsedMs:num(field(raw,'elapsedMs')),truncated:Array.isArray(truncated)?truncated.length:0}};
+  const cuts=field(raw,'truncated');
+  const cutCells=Array.isArray(cuts)?list(cuts,x=>({row:num(field(x,'row')),column:num(field(x,'column')),length:num(field(x,'length'))})):[];
+  return {kind:'rows',sql,grid:{columns,rows,hasMore:flag(field(raw,'hasMore')),elapsedMs:num(field(raw,'elapsedMs')),truncated:cutCells.length,cutCells}};
 }
 function safeSource(raw:unknown):Source {
   const id=str(field(raw,'id')), name=str(field(raw,'name')), driver=field(raw,'driver');
@@ -90,7 +94,42 @@ export type SidecarOptions = {binary:string; storage:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
 type Command = 'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
   'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
-  'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|TableRpcCommand;
+  'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|'db_history'|TableRpcCommand|ObjectRpcCommand;
+
+// Check Content-Length before vscode-jsonrpc can buffer an arbitrarily large frame.
+export class RpcFrameGuard extends Transform {
+  #header=Buffer.alloc(0);
+  #remaining=0;
+  constructor(private readonly limit=48*1024*1024){super();}
+  override _transform(input:Buffer,_encoding:BufferEncoding,callback:TransformCallback) {
+    try{
+      let at=0;
+      while(at<input.length){
+        if(this.#remaining){
+          const size=Math.min(input.length-at,this.#remaining);
+          this.push(input.subarray(at,at+size));this.#remaining-=size;at+=size;
+          continue;
+        }
+        const prior=this.#header.length;
+        const head=Buffer.concat([this.#header,input.subarray(at,Math.min(input.length,at+8192-prior))]);
+        const boundary=head.indexOf('\r\n\r\n');
+        if(boundary<0){
+          if(head.length>=8192)throw new Error('Invalid OpenIDEA frame header.');
+          this.#header=head;break;
+        }
+        const end=boundary+4;
+        const sizes=[...head.subarray(0,boundary).toString('ascii').matchAll(/^Content-Length: *([0-9]+) *$/gim)];
+        if(sizes.length!==1)throw new Error('Invalid OpenIDEA frame length.');
+        const size=Number(sizes[0][1]);
+        if(!Number.isSafeInteger(size)||size<1||size>this.limit)
+          throw new Error('OpenIDEA returned a result above the safe size limit. Use fewer rows or select fewer columns.');
+        this.push(head.subarray(0,end));at+=end-prior;
+        this.#header=Buffer.alloc(0);this.#remaining=size;
+      }
+      callback();
+    }catch(error){callback(error instanceof Error?error:new Error(String(error)));}
+  }
+}
 
 export class Sidecar {
   #client?: ReturnType<typeof createMessageConnection>;
@@ -100,6 +139,7 @@ export class Sidecar {
   #generation=0;
   #disposed=false;
   #exiting?:Promise<void>;
+  #transportError?:Error;
   #mutation:Promise<unknown>=Promise.resolve();
   constructor(private readonly options:SidecarOptions) {}
 
@@ -129,7 +169,11 @@ export class Sidecar {
       env:{...process.env,OPENIDEA_SERVER_HOME:serverHome,OPENIDEA_LOG:'error',...(tnsAdmin?{TNS_ADMIN:tnsAdmin}:{})}
     });
     this.#child=child;
-    const client=createMessageConnection(new StreamMessageReader(child.stdout),new StreamMessageWriter(child.stdin));
+    this.#transportError=undefined;
+    const guarded=new RpcFrameGuard();
+    child.stdout.pipe(guarded);
+    guarded.on('error',error=>{if(this.#child===child){this.#transportError=error;this.close();}});
+    const client=createMessageConnection(new StreamMessageReader(guarded),new StreamMessageWriter(child.stdin));
     this.#client=client;
     child.once('error',()=>{if(this.#child===child)this.close();});
     child.once('exit',()=>{if(this.#child===child)this.close();});
@@ -149,7 +193,7 @@ export class Sidecar {
       return await Promise.race([client.sendRequest<unknown>(method,args),new Promise<never>((_,reject)=>{
         timer=setTimeout(()=>{reject(new Error('OpenIDEA sidecar timed out and was stopped. Retry the command.'));this.close();},ms);
       })]);
-    } finally {clearTimeout(timer);}
+    } catch(error){throw this.#transportError??error;} finally {clearTimeout(timer);}
   }
   #invoke(cmd:Command,args:Args={},ms=30_000) {
     return this.#send('invoke',{window:'main',cmd,args},ms);
@@ -200,6 +244,14 @@ export class Sidecar {
     await this.start();
     return list(field(await this.#invoke('db_table_details',{id,schema,table}),'columns'),x=>column(x,'dataType'));
   }
+  async objectCommand(cmd:ObjectRpcCommand,args:Args):Promise<unknown> {
+    await this.start();
+    return this.#invoke(cmd,args);
+  }
+  async history(id:string) {
+    await this.start();
+    return list(await this.#invoke('db_history',{id}),x=>({text:str(field(x,'text')),time:num(field(x,'time'))}));
+  }
   async tableCommand(cmd:TableRpcCommand,args:Args):Promise<unknown> {
     await this.start();
     return this.#invoke(cmd,args,cmd==='db_table_page'||cmd==='db_apply_edits'?120_000:30_000);
@@ -228,9 +280,9 @@ export class Sidecar {
   async disconnect(id:string) {
     if(this.running)await this.#invoke('db_disconnect',{id,wholeSource:true});
   }
-  async query(input:{id:string;text:string;from:number;to:number;maxRows:number;schema?:string;console?:string;manual?:boolean},signal?:AbortSignal) {
+  async query(input:{id:string;text:string;from:number;to:number;maxRows:number;schema?:string;console?:string;manual?:boolean;capture?:{rows:number;cellUnits:number}},signal?:AbortSignal) {
     await this.start();
-    const {id,text,from,to,maxRows,console,schema,manual}=input;
+    const {id,text,from,to,maxRows,console,schema,manual,capture}=input;
     if (text.length>2_000_000) throw new Error('This SQL editor is too large (maximum 2 million characters).');
     const statements=list(await this.#invoke('db_statements',{id,text,from,to}),statement);
     if (statements.length>10) throw new Error('Select at most ten statements for a preview.');
@@ -239,9 +291,13 @@ export class Sidecar {
     const cancel=()=>{void this.#invoke('cancel_request',{id:request}).catch(()=>{});};
     signal?.addEventListener('abort',cancel,{once:true});
     try {
-      const rows=Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/statements.length));
+      // The 0.1.57 page RPC may execute the SQL again after a cursor miss,
+      // even on a SELECT. For result tabs make exactly one request; page the captured snapshot.
+      const rows=capture?Math.min(5000,Math.max(1,Math.floor(capture.rows)||1000),Math.floor(5000/statements.length)):
+        Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/statements.length));
+      const cellLimit=capture?Math.min(262144,Math.max(512,Math.floor(capture.cellUnits)||32768)):512;
       const data=await this.#invoke('db_execute',{
-        request,id,statements,maxRows:rows,schema:schema??null,cellLimit:512,
+        request,id,statements,maxRows:rows,schema:schema??null,cellLimit,
         ...(console?{console,consoleManual:manual??null}:{})
       },120_000);
       return list(data,outcome);

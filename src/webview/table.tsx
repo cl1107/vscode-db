@@ -1,10 +1,10 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState,type KeyboardEvent} from 'react';
 import {createRoot} from 'react-dom/client';
-import {cellEditable,rowEditable,safeKeyType,type CellChange,type Predicate,type TableData} from '../table-model';
+import {bounds,cellEditable,rowEditable,safeKeyType,isFilterOperator,type Coord,type Selection,type CellChange,type Predicate,type TableData} from '../table-model';
 import './table.css';
 declare function acquireVsCodeApi():{postMessage(message:unknown):void};
 const vscode=acquireVsCodeApi();
-type Snapshot={kind:'page';name:string;data:TableData;writable:boolean;revision:number;limit:number;sort?:{column:string;descending:boolean}};
+type Snapshot={kind:'page';name:string;data:TableData;writable:boolean;revision:number;limit:number;filters:Predicate[];sort?:{column:string;descending:boolean}};
 function App(){
   const [snapshot,setSnapshot]=useState<Snapshot>();
   const [busy,setBusy]=useState(true);
@@ -16,14 +16,18 @@ function App(){
   const [column,setColumn]=useState('');
   const [op,setOp]=useState<Predicate['op']>('equals');
   const [value,setValue]=useState('');
-  const [applied,setApplied]=useState(false);
+  const [end,setEnd]=useState('');
+  const [notice,setNotice]=useState('');
+  const [selection,setSelection]=useState<Selection>();
+  const grid=useRef<HTMLElement>(null);
   useEffect(()=>{
-    function receive(event:MessageEvent<Snapshot|{kind:'loading'|'error'|'cancelled'|'unchanged';message?:string}>){
+    function receive(event:MessageEvent<Snapshot|{kind:'loading'|'error'|'cancelled'|'unchanged'|'copied';message?:string}>){
       const msg=event.data;
       if(msg.kind==='page'){
-        setSnapshot(msg);discard();setError('');setBusy(false);
+        setSnapshot(msg);setSelection(undefined);discard();setError('');setBusy(false);
       } else if(msg.kind==='loading'){setBusy(true);setError('');}
       else if(msg.kind==='error'){setBusy(false);setError(msg.message??'Operation failed.');}
+      else if(msg.kind==='copied'){setNotice(msg.message??'Copied.');}
       else if(msg.kind==='cancelled'){setBusy(false);}
       else if(msg.kind==='unchanged'){setBusy(false);discard();}
     }
@@ -44,9 +48,27 @@ function App(){
   };
   const send=(kind:string,extra:Record<string,unknown>={},awaitResponse=true)=>{
     if(awaitResponse)setBusy(true);
-    setError('');
+    setError('');setNotice('');
     vscode.postMessage({kind,revision,...extra});
   };
+  function select(point:Coord,extend:boolean,focus=false){
+    setSelection(current=>({anchor:extend&&current?current.anchor:point,focus:point}));
+    if(focus)grid.current?.querySelector<HTMLElement>(`[data-row="${point.row}"][data-column="${point.column}"]`)?.focus();
+  }
+  const box=selection&&bounds(selection);
+  function selectKey(e:KeyboardEvent<HTMLElement>){
+    if(e.target instanceof HTMLInputElement||e.target instanceof HTMLButtonElement||busy||!data.rows.length||!data.columns.length)return;
+    const current=selection?.focus??{row:0,column:0};
+    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='c'&&selection){
+      e.preventDefault();send('copy',{...selection,format:e.shiftKey?'insert':'tsv'},false);return;
+    }
+    const offset=e.key==='ArrowUp'?[-1,0]:e.key==='ArrowDown'?[1,0]:e.key==='ArrowLeft'?[0,-1]:e.key==='ArrowRight'?[0,1]:undefined;
+    if(!offset)return;
+    e.preventDefault();
+    const point=selection?{row:Math.max(0,Math.min(data.rows.length-1,current.row+offset[0])),column:Math.max(0,Math.min(data.columns.length-1,current.column+offset[1]))}:current;
+    select(point,e.shiftKey,true);
+  }
+  const undoRow=(row:number)=>setChanges(prev=>new Map([...prev].filter(([,change])=>change.row!==row)));
   const blocked=busy||dirty;
   return <main>
     <header><div><h1>{name}</h1><small>{writable?'Editable cells require a primary key':'Read-only table'} · {data.rows.length?data.offset+1:0}–{data.offset+data.rows.length}</small></div><div className="group">
@@ -54,17 +76,19 @@ function App(){
       <button disabled={blocked} onClick={()=>send('csv',{},false)}>Export current page</button>
       <button disabled={blocked} onClick={()=>send('csvAll')}>Export all filtered rows</button>
     </div></header>
-    <form className="group" onSubmit={e=>{e.preventDefault();if(column){setApplied(true);send('filter',{column,op,text:value});}}}>
+    <form className="group" onSubmit={e=>{e.preventDefault();if(column)send('filter',{filters:[...snapshot.filters,{column,op,text:value,end}]});}}>
       <select aria-label="Filter column" value={column} onChange={e=>setColumn(e.target.value)} disabled={blocked}>
         <option value="">Filter column…</option>{data.columns.map((c,i)=><option key={i}>{c.name}</option>)}
       </select>
-      <select aria-label="Filter operator" value={op} onChange={e=>{const op=e.target.value;if(op==='equals'||op==='null'||op==='notNull')setOp(op);}} disabled={blocked}>
-        <option value="equals">Equals</option><option value="null">Is NULL</option><option value="notNull">Is not NULL</option>
+      <select aria-label="Filter operator" value={op} onChange={e=>{if(isFilterOperator(e.target.value))setOp(e.target.value);}} disabled={blocked}>
+        <option value="equals">Equals</option><option value="gte">At least (≥)</option><option value="lte">At most (≤)</option><option value="between">Between</option><option value="contains">Contains literal text</option><option value="prefix">Starts with literal text</option><option value="null">Is NULL</option><option value="notNull">Is not NULL</option>
       </select>
-      <input aria-label="Filter value" value={value} onChange={e=>setValue(e.target.value)} disabled={blocked||op!=='equals'}/>
-      <button disabled={blocked||!column}>Apply filter</button>
-      <button type="button" disabled={blocked||!applied} onClick={()=>{setApplied(false);setColumn('');setValue('');send('filter',{clear:true});}}>Clear</button>
+      <input aria-label={op==='between'?'From':'Filter value'} value={value} onChange={e=>setValue(e.target.value)} disabled={blocked||op==='null'||op==='notNull'}/>
+      {op==='between'&&<input aria-label="To" value={end} onChange={e=>setEnd(e.target.value)} disabled={blocked}/>}
+      <button disabled={blocked||!column||snapshot.filters.length>=12}>{snapshot.filters.length?'Add AND condition':'Apply filter'}</button>
+      <button type="button" disabled={blocked||!snapshot.filters.length} onClick={()=>send('filter',{filters:[]})}>Clear filters</button>
     </form>
+    {snapshot.filters.length>0&&<div className="group" aria-label="Applied filters">{snapshot.filters.map((f,i)=><button key={i} title="Remove condition" disabled={blocked} onClick={()=>send('filter',{filters:snapshot.filters.filter((_,j)=>j!==i)})}>{i?'AND ':''}{f.column} {f.op} {f.op==='null'||f.op==='notNull'?'':f.text}{f.op==='between'?' … '+f.end:''} ×</button>)}</div>}
     <div className="group">
       <button disabled={blocked||data.offset===0} onClick={()=>send('page',{direction:'previous'})}>Previous</button>
       <button disabled={blocked||!data.hasMore} onClick={()=>send('page',{direction:'next'})}>Next</button>
@@ -75,19 +99,30 @@ function App(){
       {writable&&<button disabled={busy||inserts.length>=10} onClick={()=>setInserts(prev=>[...prev,{}])}>Stage new row</button>}
       {dirty&&<><button disabled={busy} className="primary" onClick={()=>send('save',{changes:[...changes.values()],deleted:[...deleted],inserts:inserts.map(row=>Object.entries(row).map(([column,value])=>({column:Number(column),value})))})}>Save changes</button>
       <button disabled={busy} onClick={discard}>Discard changes</button></>}
+      {selection&&<><button disabled={busy} onClick={()=>send('copy',{...selection,format:'tsv'},false)}>Copy TSV</button><button disabled={busy} onClick={()=>send('copy',{...selection,format:'insert'},false)}>Copy as INSERT</button></>}
       {busy&&<small role="status">Working…</small>}
     </div>
     {error&&<p className="error" role="alert">{error}</p>}
-    <section className="table-scroll" aria-label="Table data" tabIndex={0}>
+    {notice&&<small role="status">{notice}</small>}
+    <small id="selection-help">Click or use arrow keys to select. Shift extends the range. Copy uses saved values from this page, not unsaved edits.</small>
+    <section ref={grid} className="table-scroll" aria-label="Table data" aria-describedby="selection-help" onKeyDown={selectKey}>
       <table><thead><tr><th scope="col">#</th>{data.columns.map((c,i)=><th scope="col" key={i}><button disabled={blocked} onClick={()=>send('sort',{column:c.name})}>{c.name}{sort?.column===c.name?(sort.descending?' ↓':' ↑'):''}</button><small>{c.typeName}{c.primaryKey?' · PK':''}</small></th>)}</tr></thead>
       <tbody>{data.rows.map((row,r)=><tr key={r} className={deleted.has(r)?'deleted':undefined}><th scope="row">{data.offset+r+1}
-      {writable&&rowEditable(data,row)&&<button disabled={busy} aria-label={`Toggle deletion for row ${data.offset+r+1}`} onClick={()=>setDeleted(prev=>{const next=new Set(prev);if(next.has(r))next.delete(r);else next.add(r);return next;})}>{deleted.has(r)?'Undo':'Delete'}</button>}</th>{row.map((original,c)=>{
+      {writable&&rowEditable(data,row)&&<button disabled={busy} aria-label={`Toggle deletion for row ${data.offset+r+1}`} onClick={()=>setDeleted(prev=>{const next=new Set(prev);if(next.has(r))next.delete(r);else next.add(r);return next;})}>{deleted.has(r)?'Undo':'Delete'}</button>}
+      {row.some((_,c)=>changes.has(`${r}:${c}`))&&<button disabled={busy} onClick={()=>undoRow(r)}>Undo row</button>}</th>{row.map((original,c)=>{
         const change=changes.get(`${r}:${c}`);
         const cell=change?change.value:original;
         const label=`Row ${data.offset+r+1}, ${data.columns[c].name}`;
-        return <td key={c} className={change?'changed':undefined}>{writable&&cellEditable(data,row,c)?
+        const inRange=Boolean(box&&r>=box.top&&r<=box.bottom&&c>=box.left&&c<=box.right);
+        const active=(selection?.focus.row??0)===r&&(selection?.focus.column??0)===c;
+        return <td key={c} data-row={r} data-column={c} data-selected={inRange} tabIndex={active?0:-1}
+          aria-label={inRange?label+', selected':label}
+          onClick={e=>{if(!(e.target instanceof HTMLInputElement)&&!(e.target instanceof HTMLButtonElement))select({row:r,column:c},e.shiftKey,true);}}
+          onFocus={e=>{if(e.target===e.currentTarget&&!selection)select({row:r,column:c},false);}}
+          className={change?'changed':undefined}>{writable&&cellEditable(data,row,c)?
           <div className="edit-cell">
             <input aria-label={label} type="text" value={cell??''} placeholder={cell===null?'NULL':''} disabled={busy||deleted.has(r)} onChange={e=>edit(r,c,e.target.value)}/>
+            {change&&<button aria-label={`Undo ${label}`} disabled={busy} onClick={()=>edit(r,c,original)}>Undo</button>}
             <button aria-label={`Set ${label} to NULL`} disabled={busy||deleted.has(r)||cell===null} onClick={()=>edit(r,c,null)}>NULL</button>
           </div>:cell===null?<i>NULL</i>:cell}
         </td>;

@@ -6,7 +6,25 @@ type Key={column:string;value:string}[];
 type Values={column:string;value:Cell}[];
 type Update={kind:'update';key:Key;values:Values};
 export type TableEdit=Update|{kind:'delete';key:Key}|{kind:'insert';values:Values};
-export type Predicate={column:string;op:'equals'|'null'|'notNull';text:string};
+export const filterOperators=['equals','null','notNull','gte','lte','between','contains','prefix'] as const;
+export type Operator=typeof filterOperators[number];
+export function isFilterOperator(v:unknown):v is Operator{return filterOperators.some(op=>v===op);}
+export type Predicate={column:string;op:Operator;text:string;end?:string};
+type Dialect='sqlite'|'mysql'|'postgres'|'oracle';
+function identifier(value:string,dialect:Dialect){
+  const quote=dialect==='mysql'?'\x60':'"';
+  return quote+value.split(quote).join(quote+quote)+quote;
+}
+function literal(value:string,dialect:Dialect){
+  if(value.includes('\0'))throw new Error('NUL bytes cannot be represented in a SQL literal.');
+  // SQL modes disagree about backslash, so use a character expression in MySQL.
+  if(dialect==='mysql'&&value.includes('\\')){
+    const hex=Array.from(new TextEncoder().encode(value),b=>b.toString(16).padStart(2,'0')).join('');
+    return "CONVERT(X'"+hex+"' USING utf8mb4)";
+  }
+  const escape=dialect==='postgres'&&value.includes('\\');
+  return (escape?'E':'')+"'"+(escape?value.replace(/\\/g,'\\\\'):value).replace(/'/g,"''")+"'";
+}
 function obj(v:unknown):Record<string,unknown> {
   if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('Invalid table response.');
   return Object.fromEntries(Object.entries(v));
@@ -29,15 +47,55 @@ export function decodePage(v:unknown):TableData{
   });
   return {columns,rows,offset,hasMore:r.hasMore};
 }
-export function dataFilter(predicate:Predicate|undefined,columns:TableColumn[],mysql:boolean){
-  if(!predicate)return null;
-  if(!columns.some(c=>c.name===predicate.column)||/[;\u0000-\u001f]/.test(predicate.column))throw new Error('Invalid filter column.');
-  const quote=mysql?'\x60':'"';
-  const ident=quote+predicate.column.split(quote).join(quote+quote)+quote;
-  if(predicate.op==='null')return ident+' IS NULL';
-  if(predicate.op==='notNull')return ident+' IS NOT NULL';
-  if(/[;\\\u0000-\u001f]/.test(predicate.text)||predicate.text.length>1024)throw new Error('This filter value contains unsupported characters or is too long.');
-  return ident+" = '"+predicate.text.replace(/'/g,"''")+"'";
+export function dataFilter(input:Predicate|Predicate[]|undefined,columns:TableColumn[],engine:Dialect|boolean){
+  const filters=input?Array.isArray(input)?input:[input]:[];
+  if(!filters.length)return null;
+  if(filters.length>12)throw new Error('At most 12 filter conditions are supported.');
+  const dialect=engine===true?'mysql':engine===false?'sqlite':engine;
+  const text=(value:unknown)=>{
+    // The upstream filter adapter strips at the first semicolon, even inside literals.
+    if(typeof value!=='string'||/[;\\\u0000-\u001f]/.test(value)||value.length>1024)throw new Error('Filter value contains unsupported characters or is too long.');
+    return literal(value,dialect);
+  };
+  const clauses=filters.map(predicate=>{
+    if(!columns.some(c=>c.name===predicate.column)||/[;\u0000-\u001f]/.test(predicate.column))throw new Error('Invalid filter column.');
+    const ident=identifier(predicate.column,dialect);
+    if(predicate.op==='null')return ident+' IS NULL';
+    if(predicate.op==='notNull')return ident+' IS NOT NULL';
+    const value=text(predicate.text);
+    if(predicate.op==='equals')return ident+' = '+value;
+    if(predicate.op==='gte')return ident+' >= '+value;
+    if(predicate.op==='lte')return ident+' <= '+value;
+    if(predicate.op==='between')return ident+' BETWEEN '+value+' AND '+text(predicate.end);
+    if(predicate.op==='contains'||predicate.op==='prefix'){
+      if(!predicate.text)throw new Error('Enter a non-empty text filter.');
+      const needle=dialect==='postgres'?'STRPOS(CAST('+ident+' AS TEXT), '+value+')':
+        'INSTR('+ident+', '+value+')';
+      return needle+(predicate.op==='contains'?' > 0':' = 1');
+    }
+    throw new Error('Unknown filter operator.');
+  });
+  return clauses.length===1?clauses[0]:clauses.map(x=>'('+x+')').join(' AND ');
+}
+export type Coord={row:number;column:number};
+export type Selection={anchor:Coord;focus:Coord};
+export function bounds(s:Selection){
+  return {top:Math.min(s.anchor.row,s.focus.row),bottom:Math.max(s.anchor.row,s.focus.row),left:Math.min(s.anchor.column,s.focus.column),right:Math.max(s.anchor.column,s.focus.column)};
+}
+export function formatSelection(data:TableData,s:Selection,format:'tsv'|'insert',target:{dialect:Dialect;schema:string;table:string}){
+  const {top,bottom,left,right}=bounds(s);
+  if(![top,bottom,left,right].every(Number.isSafeInteger)||top<0||left<0||bottom>=data.rows.length||right>=data.columns.length)throw new Error('Selection is outside the current page.');
+  const rows=data.rows.slice(top,bottom+1).map(row=>row.slice(left,right+1));
+  if(format==='tsv'){
+    const escape=(v:Cell)=>v===null?'NULL':v===''?'""':/[\t\r\n"]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
+    return rows.map(row=>row.map(escape).join('\t')).join('\n');
+  }
+  const {dialect,schema,table}=target;
+  const name=[schema,table].map(x=>identifier(x,dialect)).join('.');
+  const columns=data.columns.slice(left,right+1);
+  if(columns.some(c=>/BLOB|BINARY|BYTEA|RAW|GEOMETRY|ARRAY/i.test(c.typeName)))throw new Error('Copy as INSERT is unavailable for binary and complex values.');
+  const vars=columns.map(c=>identifier(c.name,dialect)).join(', ');
+  return rows.map(row=>'INSERT INTO '+name+' ('+vars+') VALUES ('+row.map(v=>v===null?'NULL':literal(v,dialect)).join(', ')+');').join('\n');
 }
 export function rowEditable(data:TableData,row:Cell[]):boolean{
   const keys=data.columns.map((c,i)=>({c,i})).filter(x=>x.c.primaryKey);

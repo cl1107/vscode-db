@@ -4,7 +4,7 @@ import {open,rename,rm,mkdtemp} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
 import type {Sidecar,Source} from './sidecar';
-import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,type CellChange,type Predicate,type TableData} from './table-model';
+import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,formatSelection,isFilterOperator,type Coord,type CellChange,type Predicate,type TableData} from './table-model';
 
 type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;schema:string;table:string;tableKind?:string;beforeWrite?:()=>void};
 type Sort={column:string;descending:boolean};
@@ -25,7 +25,7 @@ export async function openTable(options:TableOptions){
   const nonce=randomBytes(24).toString('base64');
   const resource=(name:string)=>web.asWebviewUri(vscode.Uri.joinPath(dist,name));
   let page:TableData|undefined,seq=0,pageRevision=0,disposed=false,busy=false;
-  let filter:Predicate|undefined,sort:Sort|undefined,limit=50,request:number|undefined;
+  let filter:Predicate[]=[],sort:Sort|undefined,limit=50,request:number|undefined;
   const writable=!source.readOnly&&(!options.tableKind||options.tableKind==='table');
   const send=(message:unknown)=>disposed?Promise.resolve(false):web.postMessage(message);
   function sortOrder(columns:TableData['columns']){
@@ -43,7 +43,7 @@ export async function openTable(options:TableOptions){
     try {
       const columns=page?.columns??[];
       const order=sortOrder(columns);
-      const pageFilter=dataFilter(filter,columns,source.driver==='mysql');
+      const pageFilter=dataFilter(filter,columns,source.driver);
       let data=decodePage(await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:order,filter:pageFilter}));
       if(generation!==seq||disposed)return;
       // Discover PK order on first load before showing a pageable snapshot.
@@ -53,7 +53,8 @@ export async function openTable(options:TableOptions){
       }
       if(generation!==seq||disposed)return;
       page=data;pageRevision=generation;
-      await send({kind:'page',data,writable,name:`${schema}.${table}`,revision:generation,limit,sort});
+      await send({kind:'page',data,writable,name:`${schema}.${table}`,revision:generation,limit,sort,filters:filter});
+      return true;
     }catch(error){if(generation===seq)void send({kind:'error',message:report(error)});}
     finally{if(request===id)request=undefined;}
   }
@@ -67,7 +68,7 @@ export async function openTable(options:TableOptions){
       const confirm=await vscode.window.showWarningMessage('This table has no primary key. Concurrent changes can duplicate or skip rows during export.',{modal:true},'Export anyway');
       if(confirm!=='Export anyway'||disposed)return;
     }
-    const predicate=dataFilter(filter,snapshot.columns,source.driver==='mysql');
+    const predicate=dataFilter(filter,snapshot.columns,source.driver);
     const dir=await mkdtemp(join(dirname(destination.fsPath),'.vscode-db-export-'));
     const temp=join(dir,'data.csv');
     try{
@@ -119,11 +120,25 @@ export async function openTable(options:TableOptions){
       }else if(raw.kind==='sort'&&typeof raw.column==='string'&&page.columns.some(c=>c.name===raw.column)){
         sort={column:raw.column,descending:sort?.column===raw.column&&!sort.descending}; await load(0);
       }else if(raw.kind==='filter'){
-        if(raw.clear===true){filter=undefined;await load(0);return;}
-        if(typeof raw.column!=='string'||typeof raw.text!=='string'||(raw.op!=='equals'&&raw.op!=='null'&&raw.op!=='notNull'))return;
-        const candidate:Predicate={column:raw.column,text:raw.text,op:raw.op};
-        dataFilter(candidate,page.columns,source.driver==='mysql');
-        filter=candidate;await load(0);
+        if(!Array.isArray(raw.filters)||raw.filters.length>12)throw new Error('Invalid filters.');
+        const candidate:Predicate[]=raw.filters.map((value:unknown)=>{
+          if(!rec(value)||typeof value.column!=='string'||!isFilterOperator(value.op)||typeof value.text!=='string'||(value.end!==undefined&&typeof value.end!=='string'))throw new Error('Invalid filter condition.');
+          return {column:value.column,op:value.op,text:value.text,end:value.end};
+        });
+        dataFilter(candidate,page.columns,source.driver);
+        const previous=filter;
+        filter=candidate;
+        if(!await load(0))filter=previous;
+      }else if(raw.kind==='copy'){
+        const point=(value:unknown):Coord=>{
+          if(!rec(value)||typeof value.row!=='number'||typeof value.column!=='number')throw new Error('Invalid table selection.');
+          return {row:value.row,column:value.column};
+        };
+        if(raw.format!=='tsv'&&raw.format!=='insert')return;
+        const text=formatSelection(page,{anchor:point(raw.anchor),focus:point(raw.focus)},raw.format,{dialect:source.driver,schema,table});
+        if(text.length>8_000_000)throw new Error('Select fewer cells to copy.');
+        await vscode.env.clipboard.writeText(text);
+        await send({kind:'copied',message:raw.format==='insert'?'INSERT statements copied. Nothing was executed.':'Selected cells copied as TSV.'});
       }else if(raw.kind==='ddl'){
         await showTableDdl(options);
       }else if(raw.kind==='csvAll'){
@@ -164,7 +179,7 @@ export async function openTable(options:TableOptions){
           const expected=page;
           const current=decodePage(await db.tableCommand('db_table_page',{
             ...target,request:db.nextRequestId(),offset:expected.offset,limit,sort:sortOrder(expected.columns),
-            filter:dataFilter(filter,expected.columns,source.driver==='mysql')
+            filter:dataFilter(filter,expected.columns,source.driver)
           }));
           const changed=new Set([...changes.map(c=>c.row),...deletions]);
           if(JSON.stringify(current.columns)!==JSON.stringify(expected.columns)||

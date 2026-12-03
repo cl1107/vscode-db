@@ -31,6 +31,10 @@ jobs:
         run: |
           npm run sidecar:install
           echo "OPENIDEA_SERVER_BINARY=$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" >> "$GITHUB_ENV"
+      - name: Allow procedure and trigger fixtures on disposable MySQL
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: docker exec -e MYSQL_PWD=disposable-root-ci "$MYSQL_CONTAINER" mysql --user=root --execute="SET GLOBAL log_bin_trust_function_creators=1"
       - run: npm test
         env:
           VSCODE_DB_FIXTURE_MYSQL_PORT: 33217
@@ -71,4 +75,4 @@ jobs:
           npm run sidecar:install
           npm run build
           OPENIDEA_SERVER_BINARY="$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" \
-            node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs
+            node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs test/objects.test.cjs
