@@ -155,7 +155,7 @@ function planNode(x:unknown):PlanNode {
   return {parent:parent===null||parent===undefined?null:num(parent),operation:str(field(x,'operation')),params:str(field(x,'params')),
     properties:list(field(x,'properties'),p=>({name:str(field(p,'name')),value:str(field(p,'value'))}))};
 }
-export type SidecarOptions = {binary:string; storage:string; tnsAdmin?:string};
+export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
 type Command = 'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
   'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
@@ -215,11 +215,13 @@ export class Sidecar {
     return this.#ready ??= this.#start().catch(e=>{this.close();throw e;});
   }
   async #start() {
-    const {binary,storage,tnsAdmin}=this.options;
+    const {binary:binaryOption,storage,tnsAdmin}=this.options;
     const generation=this.#generation;
-    if (!isAbsolute(binary)) throw new Error('Set VS Code DB: Server Path to an absolute path or run npm run sidecar:install.');
+    const binary=typeof binaryOption==='function'?await binaryOption():binaryOption;
+    if (generation!==this.#generation) throw new Error('Sidecar startup was stopped.');
+    if (!isAbsolute(binary)) throw new Error('Set VS Code DB: Server Path to an absolute path or run VS Code DB: Download / Reinstall Sidecar.');
     try { await access(binary,constants.X_OK); } catch {
-      throw new Error('openidea-server is missing or not executable. Run npm run sidecar:install or set VS Code DB: Server Path.');
+      throw new Error('openidea-server is missing or not executable. Run VS Code DB: Download / Reinstall Sidecar or set VS Code DB: Server Path.');
     }
     if (tnsAdmin) {
       if (!isAbsolute(tnsAdmin)) throw new Error('The Oracle TNS directory must be absolute.');

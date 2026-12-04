@@ -59,6 +59,10 @@
         "title": "VS Code DB: Check Sidecar"
       },
       {
+        "command": "vscode-db.installSidecar",
+        "title": "VS Code DB: Download / Reinstall Sidecar"
+      },
+      {
         "command": "vscode-db.reset",
         "title": "VS Code DB: Stop Sidecar"
       },
@@ -515,6 +519,20 @@
           "scope": "machine",
           "restricted": true,
           "description": "Absolute path to the verified openidea-server 0.1.57 executable."
+        },
+        "vscode-db.autoDownloadSidecar": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "restricted": true,
+          "description": "Automatically download and verify the pinned OpenIDEA sidecar binary on first use when missing."
+        },
+        "vscode-db.downloadMirror": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "restricted": true,
+          "description": "Optional HTTPS mirror base URL (or template containing {url}) for downloading the OpenIDEA sidecar."
         },
         "vscode-db.oracleTnsAdmin": {
           "type": "string",

@@ -13,7 +13,7 @@ npm run check
 npm run build
 ```
 
-打开本仓库按 **F5** 启动扩展开发宿主，也可以 `npm run package` 后用 **Install from VSIX…** 安装。VSIX 本身不包含 sidecar。如果自行安装了 v0.1.57，可将其绝对路径填到用户设置 `vscode-db.serverPath`。
+打开本仓库按 **F5** 启动扩展开发宿主，也可以 `npm run package` 后用 **Install from VSIX…** 安装。VSIX 本身不包含 sidecar，首次打开 Connections 视图或执行数据库命令时会自动检查并下载官方 v0.1.57 sidecar（含进度显示与 SHA-256 校验，默认开启 `vscode-db.autoDownloadSidecar`）。如网络访问 GitHub 较慢，可配置 `vscode-db.downloadMirror`（支持 HTTPS 目录基址或 `{url}` 模板），或随时执行命令 **VS Code DB: Download / Reinstall Sidecar**；如果已自行安装 v0.1.57，可将绝对路径填到 `vscode-db.serverPath`。
 
 ## 日常使用
 
