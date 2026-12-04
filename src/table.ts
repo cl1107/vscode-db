@@ -5,6 +5,7 @@ import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
 import type {Sidecar,Source} from './sidecar';
 import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,formatSelection,isFilterOperator,type Coord,type CellChange,type Predicate,type TableData} from './table-model';
+import {formatGridCopy,isCopyFormat,type CopyFormat} from './grid-copy';
 
 type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;schema:string;table:string;tableKind?:string;beforeWrite?:()=>void};
 type Sort={column:string;descending:boolean};
@@ -139,6 +140,20 @@ export async function openTable(options:TableOptions){
         if(text.length>8_000_000)throw new Error('Select fewer cells to copy.');
         await vscode.env.clipboard.writeText(text);
         await send({kind:'copied',message:raw.format==='insert'?'INSERT statements copied. Nothing was executed.':'Selected cells copied as TSV.'});
+      }else if(raw.kind==='copySelection'&&isCopyFormat(raw.format)&&Array.isArray(raw.rows)&&Array.isArray(raw.columns)){
+        const rows=raw.rows.filter((x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x));
+        const columns=raw.columns.filter((x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x));
+        const text=formatGridCopy(page,{rows,columns},raw.format as CopyFormat,{dialect:source.driver,schema,table});
+        if(text.length>8_000_000)throw new Error('Select fewer cells to copy.');
+        await vscode.env.clipboard.writeText(text);
+        const sqlMsg=raw.format==='insert'||raw.format==='update'||raw.format==='delete'
+          ?`Copied SQL ${raw.format.toUpperCase()} (${rows.length} row(s)). Nothing was executed.`
+          :`Copied ${rows.length} row(s) as ${raw.format.toUpperCase()}.`;
+        await send({kind:'copied',message:sqlMsg});
+      }else if(raw.kind==='copyText'&&typeof raw.text==='string'){
+        await vscode.env.clipboard.writeText(raw.text);
+        const label=typeof raw.label==='string'?raw.label:'Value';
+        await send({kind:'copied',message:`Copied ${label}: ${raw.text.slice(0,80)}`});
       }else if(raw.kind==='ddl'){
         await showTableDdl(options);
       }else if(raw.kind==='csvAll'){

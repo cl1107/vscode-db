@@ -3,10 +3,11 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {mkdtemp,open,rename,rm} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
-import {type Outcome,type Grid,record} from './sidecar';
-import {cellDetail,csvRow,sliceGrid,snapshotWeight} from './result-model';
+import {type Driver,type Outcome,type Grid,record} from './sidecar';
+import {cellDetail,csvRow,gridToJson,gridToMarkdown,sliceGrid,snapshotWeight} from './result-model';
+import {formatGridCopy,inferTableFromSql,isCopyFormat,type CopyFormat} from './grid-copy';
 
-type Run={id:string;when:number;source:string;pinned:boolean;outcomes:Outcome[];weight:number};
+type Run={id:string;when:number;source:string;driver:Driver;pinned:boolean;outcomes:Outcome[];weight:number};
 type View={panel:vscode.WebviewPanel;owner:string;runs:Run[];runId?:string;statement:number;page:number;pageSize:number;busy:boolean;closed:boolean};
 const CAPTURE_BUDGET=100*1024*1024;
 const PIN_LIMIT=12;
@@ -17,7 +18,7 @@ const explain=(error:unknown)=>error instanceof Error?error.message:String(error
 export class ResultWorkbench implements vscode.Disposable {
   readonly #views=new Map<string,View>();
   constructor(private readonly context:vscode.ExtensionContext) {}
-  show(owner:string,label:string,source:string,outcomes:Outcome[],pageSize=100) {
+  show(owner:string,label:string,source:string,outcomes:Outcome[],pageSize=100,driver:Driver='postgres') {
     let view=this.#views.get(owner);
     const weight=snapshotWeight(outcomes);
     if(weight>CAPTURE_BUDGET)throw new Error('The captured result was too large to display safely. Reduce the capture row or cell limit.');
@@ -35,7 +36,7 @@ export class ResultWorkbench implements vscode.Disposable {
       if(!candidate)throw new Error('Pinned results exceed the result memory budget. Unpin or close some results.');
       candidate.panel.dispose();
     }
-    const run:Run={id:randomUUID(),when:Date.now(),source,pinned:false,outcomes,weight};
+    const run:Run={id:randomUUID(),when:Date.now(),source,driver,pinned:false,outcomes,weight};
     view.runs=[run,...pinned];
     view.runId=run.id;view.statement=0;view.page=0;
     view.pageSize=Math.min(500,Math.max(1,Math.floor(pageSize)||100));
@@ -73,8 +74,12 @@ export class ResultWorkbench implements vscode.Disposable {
       kind:'rows',columns:item.grid.columns,...range,
       hasMore:item.grid.hasMore,cutCount:item.grid.truncated,elapsedMs:item.grid.elapsedMs
     }:item.kind==='error'?{kind:'error',message:item.message}:{kind:'affected',count:item.count,elapsedMs:item.elapsedMs};
+    const statuses=run.outcomes.map(o=>o.kind);
+    const failed=run.outcomes.filter(o=>o.kind==='error').length;
+    const totalAffected=run.outcomes.reduce((sum,o)=>sum+(o.kind==='affected'?o.count:0),0);
     await view.panel.webview.postMessage({
       kind:'state',runs,runId:run.id,statement:view.statement,count:run.outcomes.length,
+      statuses,batchSummary:{total:run.outcomes.length,succeeded:run.outcomes.length-failed,failed,totalAffected},
       sql:item.sql.slice(0,8000)+(item.sql.length>8000?'\n…':''),busy:view.busy,detail
     });
   }
@@ -113,6 +118,39 @@ export class ResultWorkbench implements vscode.Disposable {
       if(message.kind==='cell'&&integer(message.row)&&integer(message.column)){
         const detail=cellDetail(result.grid,message.row,message.column);
         await view.panel.webview.postMessage({kind:'cell',runId:run.id,statement:view.statement,...detail});
+      }else if(message.kind==='copySelection'&&isCopyFormat(message.format)&&Array.isArray(message.rows)&&Array.isArray(message.columns)){
+        const rows=message.rows.filter(integer);
+        const columns=message.columns.filter(integer);
+        const inferred=inferTableFromSql(result.sql);
+        const text=formatGridCopy(result.grid,{rows,columns},message.format as CopyFormat,{dialect:run.driver,...inferred});
+        if(text.length>8_000_000)throw new Error('Select fewer cells to copy.');
+        await vscode.env.clipboard.writeText(text);
+        const sqlMsg=message.format==='insert'||message.format==='update'||message.format==='delete'
+          ?`Copied SQL ${message.format.toUpperCase()} (${rows.length} row(s)). Nothing was executed.`
+          :`Copied ${rows.length} row(s) as ${message.format.toUpperCase()}.`;
+        await view.panel.webview.postMessage({kind:'copied',message:sqlMsg});
+      }else if(message.kind==='copyText'&&typeof message.text==='string'){
+        await vscode.env.clipboard.writeText(message.text);
+        const label=typeof message.label==='string'?message.label:'Value';
+        await view.panel.webview.postMessage({kind:'copied',message:`Copied ${label}: ${message.text.slice(0,80)}`});
+      }else if(message.kind==='copy'&&(message.format==='json'||message.format==='markdown')){
+        const page=sliceGrid(result.grid,view.page,view.pageSize);
+        const start=page.offset,end=page.offset+page.rows.length;
+        const text=message.format==='json'?gridToJson(result.grid,start,end):gridToMarkdown(result.grid,start,end);
+        await vscode.env.clipboard.writeText(text);
+        void vscode.window.showInformationMessage(`VS Code DB: Copied current page as ${message.format==='json'?'JSON':'Markdown'}.`);
+      }else if(message.kind==='exportJson'&&(message.scope==='page'||message.scope==='capture')){
+        const page=sliceGrid(result.grid,view.page,view.pageSize);
+        const start=message.scope==='page'?page.offset:0;
+        const end=message.scope==='page'?page.offset+page.rows.length:result.grid.rows.length;
+        const dest=await vscode.window.showSaveDialog({
+          title:message.scope==='capture'?'Export captured result as JSON':'Export current page as JSON',
+          filters:{JSON:['json']},defaultUri:vscode.Uri.file(join(homedir(),'query-results.json'))
+        });
+        if(dest&&!view.closed){
+          await vscode.workspace.fs.writeFile(dest,Buffer.from(gridToJson(result.grid,start,end),'utf8'));
+          void vscode.window.showInformationMessage(`VS Code DB: Exported ${(end-start).toLocaleString()} row(s) as JSON.`);
+        }
       }else if(message.kind==='csv'&&(message.scope==='page'||message.scope==='capture')){
         const page=sliceGrid(result.grid,view.page,view.pageSize);
         const start=message.scope==='page'?page.offset:0;

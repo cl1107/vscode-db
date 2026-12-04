@@ -7,7 +7,7 @@ const {join,resolve}=require('node:path');
 const {buildSync}=require('esbuild');
 const model={exports:{}};
 new Function('module','exports',buildSync({entryPoints:[resolve(__dirname,'../src/table-model.ts')],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(model,model.exports);
-const {decodePage,buildEdits,dataFilter,pageCsv,pageCsvBytes,rowEdits,formatSelection}=model.exports;
+const {decodePage,buildEdits,dataFilter,filterColumns,pageCsv,pageCsvBytes,rowEdits,formatSelection}=model.exports;
 const {Sidecar}=require('../dist/sidecar.js');
 test('table filters are literal-only and spreadsheet formula cells are neutralized',()=>{
   const data={columns:[{name:'name',typeName:'TEXT',primaryKey:false}],rows:[['=1+2'],['safe'],[null]],hasMore:false,offset:0};
@@ -28,6 +28,20 @@ test('safe composed range and text filters, plus rectangular TSV and dialect INS
   assert.equal(formatSelection(data,selection,'tsv',{dialect:'sqlite',schema:'main',table:'t'}),"O'Reilly\tNULL\n\"a\tb\"\t\"\"");
   assert.match(formatSelection(data,selection,'insert',{dialect:'mysql',schema:'sample',table:'t`b'}),/INSERT INTO `sample`\.`t``b` \(`i"d`, `va``l`\) VALUES \('O''Reilly', NULL\);/);
   assert.throws(()=>formatSelection(data,{anchor:{row:0,column:0},focus:{row:5,column:0}},'tsv',{dialect:'sqlite',schema:'main',table:'t'}),/outside/);
+});
+test('column filter search ranks exact, prefix, substring, and type matches',()=>{
+  const cols=[
+    {name:'created_at',typeName:'TIMESTAMP',primaryKey:false},
+    {name:'user_id',typeName:'BIGINT',primaryKey:false},
+    {name:'id',typeName:'BIGINT',primaryKey:true},
+    {name:'id_card_no',typeName:'VARCHAR(32)',primaryKey:false},
+    {name:'status',typeName:'VARCHAR(16)',primaryKey:false}
+  ];
+  assert.deepEqual(filterColumns(cols,'').map(c=>c.name),cols.map(c=>c.name));
+  assert.deepEqual(filterColumns(cols,'id').map(c=>c.name),['id','id_card_no','user_id']);
+  assert.deepEqual(filterColumns(cols,'card no').map(c=>c.name),['id_card_no']);
+  assert.deepEqual(filterColumns(cols,'timestamp').map(c=>c.name),['created_at']);
+  assert.deepEqual(filterColumns(cols,'nonexistent'),[]);
 });
 test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edit',{skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
   const folder=await mkdtemp(join(tmpdir(),'vscode-db-table-'));

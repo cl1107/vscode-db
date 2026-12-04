@@ -20,5 +20,20 @@ thead button{padding:0;background:none;color:inherit;border:none;white-space:now
 .changed{outline:1px solid var(--vscode-gitDecoration-modifiedResourceForeground);background:var(--vscode-editor-findMatchHighlightBackground)}
 .error{color:var(--vscode-errorForeground)}
 .deleted{opacity:.65;text-decoration:line-through}
-td[data-selected=true]{background:var(--vscode-editor-selectionBackground)}
+td[data-selected=true],th[data-selected=true]{background:var(--vscode-editor-selectionBackground)}
+tr[data-row-selected=true] td{background:var(--vscode-list-activeSelectionBackground,var(--vscode-editor-selectionBackground));color:var(--vscode-list-activeSelectionForeground,inherit)}
+.row-hdr{cursor:pointer;user-select:none}
 td:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:-1px}
+.col-picker{position:relative;display:inline-flex;min-width:190px}
+.col-picker-control{position:relative;display:flex;align-items:center;width:100%}
+.col-picker-control input{width:100%;padding-right:24px;box-sizing:border-box}
+.col-picker-clear{position:absolute;right:2px;top:50%;transform:translateY(-50%);border:none;background:transparent;color:var(--vscode-descriptionForeground);padding:0 5px;line-height:1;font-size:1rem;cursor:pointer}
+.col-picker-clear:hover{color:var(--vscode-foreground)}
+.col-picker-list{position:absolute;top:calc(100% + 2px);left:0;z-index:20;margin:0;padding:2px 0;list-style:none;min-width:100%;width:max-content;max-width:380px;max-height:260px;overflow-y:auto;background:var(--vscode-dropdown-background,var(--vscode-editorWidget-background));color:var(--vscode-dropdown-foreground,var(--vscode-foreground));border:1px solid var(--vscode-dropdown-border,var(--vscode-panel-border));box-shadow:0 4px 12px var(--vscode-widget-shadow,rgba(0,0,0,.25))}
+.col-picker-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 8px;cursor:pointer;white-space:nowrap}
+.col-picker-list li[data-active=true]{background:var(--vscode-list-activeSelectionBackground,var(--vscode-editor-selectionBackground));color:var(--vscode-list-activeSelectionForeground,inherit)}
+.col-picker-list li[aria-selected=true] .col-picker-name{font-weight:600}
+.col-picker-name{overflow:hidden;text-overflow:ellipsis}
+.col-picker-meta{font-size:.82em;color:var(--vscode-descriptionForeground)}
+.col-picker-list li[data-active=true] .col-picker-meta{color:inherit;opacity:.85}
+.col-picker-empty{color:var(--vscode-descriptionForeground);cursor:default!important;font-style:italic}

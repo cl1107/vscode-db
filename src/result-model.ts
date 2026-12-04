@@ -39,3 +39,19 @@ export function csvRow(values:readonly (string|null)[]) {
     return '"'+safe.replace(/"/g,'""')+'"';
   }).join(',')+'\r\n';
 }
+export function gridToJson(grid:Grid,start=0,end=grid.rows.length):string {
+  const names=grid.columns.map(c=>c.name);
+  const objects=grid.rows.slice(start,end).map(row=>{
+    const item:Record<string,string|null>={};
+    for(let i=0;i<names.length;i++)item[names[i]]=row[i]??null;
+    return item;
+  });
+  return JSON.stringify(objects,null,2)+'\n';
+}
+export function gridToMarkdown(grid:Grid,start=0,end=grid.rows.length):string {
+  const esc=(v:string|null)=>v===null?'*NULL*':v.replace(/\|/g,'\\|').replace(/\r?\n/g,' ');
+  const header='| '+grid.columns.map(c=>esc(c.name)).join(' | ')+' |';
+  const sep='| '+grid.columns.map(()=>'---').join(' | ')+' |';
+  const body=grid.rows.slice(start,end).map(row=>'| '+row.map(esc).join(' | ')+' |');
+  return [header,sep,...body].join('\n')+'\n';
+}

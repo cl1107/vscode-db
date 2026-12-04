@@ -17,6 +17,17 @@ npm run build
 
 ## 日常使用
 
+### v0.4 对齐 OpenIDEA 的核心数据库工作流
+
+- **驱动、颜色与 SSH 隧道**：连接表单新增 **SQL Server** 和 **ClickHouse** 驱动，支持连接配色（如红色标识生产库，同步显示在树图标和状态栏）、备注，以及内置 **SSH 隧道**（支持 OpenSSH config/agent、私钥和密码，凭据存在 SecretStorage，内置 **Test SSH Tunnel** 与未知主机指纹信任确认）。支持 **Duplicate Connection** 快速复制连接配置。
+- **连接分组与 PostgreSQL 库管理**：支持在 Connections 视图新建、重命名、删除文件夹并移动连接；PostgreSQL 连接支持新建和删除数据库（预览 SQL 并弹窗确认）。
+- **Explain Plan（执行计划）**：SQL 编辑器按 `Cmd/Ctrl+Shift+E` 或标题栏图标即可查看层级执行计划树与节点属性，支持复制为文本或 JSON。
+- **ER 图（交互式 SVG + Mermaid）**：在 Schema 或表节点右键 **Show ER Diagram**，基于真实外键自动布局，支持拖拽、缩放、高亮搜索、双击打开表，以及导出 **SVG** 或 **Mermaid `erDiagram`**。
+- **只读 Schema Compare（结构对比）**：在 Schema 节点右键 **Compare Schemas**，支持同库或跨库对比表、列、索引与外键差异，并生成只读迁移 SQL 预览（仅复制或打开到编辑器，不自动执行）。
+- **SQL 格式化、参数与高危语句保护**：注册原生 VS Code SQL 格式化（`Shift+Alt+F`）；执行含 `:param` / `${param}` 的 SQL 时自动弹窗收集参数（`vscode-db.promptParameters`）；可写连接执行无 `WHERE` 的 `DELETE/UPDATE`、`TRUNCATE`、`DROP` 前二次确认（`vscode-db.confirmUnsafeStatements`）。
+- **对象快捷操作与表权限**：表节点支持 **Copy Qualified Name**、**Generate SQL Script…**（SELECT / INSERT / UPDATE / DELETE / DDL）、**Rename / Truncate / Drop**（均预览 SQL 并确认），对象树新增 **Grants** 权限节点，支持清空查询历史。
+- **Database Log 与多格式结果导出**：独立的 `VS Code DB: Database Log` 输出通道记录连接、查询耗时、取消、执行计划与事务变更；SQL Results 新增 **Copy Markdown**、**Copy JSON** 与 **Export JSON**。
+
 ### v0.3 结果与对象工具
 
 - **SQL Results**：每个 SQL 文档一个结果页。点 **Pin result** 保留本轮结果，重跑只替换未固定结果。多语句按语句切换。翻页、查看长值和 CSV 导出基于同一次执行的内存快照，不会重新执行 SQL。**Browse Query History** 按连接选择并重新打开 SQL，不自动执行。
@@ -35,7 +46,7 @@ npm run build
 | P3 表数据 | 点击表名打开表格。支持服务端分页、排序和组合筛选。 |
 | P4 SQL 编辑 | 已连接的 SQL 文件提供 Schema、表、列、别名与关键字补全。可取消长查询；在可写连接的 Console 中，用命令面板切手动提交、提交或回滚。 |
 | P5 编辑与导出 | 表格可暂存改单元格、新增和按主键删除，检查后显式保存。可查看 DDL，导出当前页或全部筛选结果为 CSV。 |
-| P6 | 暂不做：SSH 隧道、执行计划、MyBatis 支持。 |
+| P6 | 已补齐：SSH 隧道、Explain Plan 执行计划、ER 图、Schema Compare、SQL 格式化/参数/高危保护、连接分组与 Database Log；暂不做 MyBatis 支持。 |
 
 表格写入默认禁止；只有普通表和显式可写的连接才启用。修改或删除已有行需要完整主键。编辑支持常见文本和精确数值类型。保存前对照当前行做一次复查，但复查和写入不是原子的，不可取代数据库并发控制。完整 CSV 导出分批读取、可取消，不提供事务一致性快照。SQL 结果基于单次执行的快照，与表格分页分开。
 

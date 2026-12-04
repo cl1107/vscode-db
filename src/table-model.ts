@@ -1,3 +1,5 @@
+import type {Driver} from './sidecar';
+import {positionOf,quoteIdent,quoteLiteral} from './dialect';
 export type Cell=string|null;
 export type TableColumn={name:string;typeName:string;primaryKey:boolean};
 export type TableData={columns:TableColumn[];rows:Cell[][];hasMore:boolean;offset:number};
@@ -10,21 +12,28 @@ export const filterOperators=['equals','null','notNull','gte','lte','between','c
 export type Operator=typeof filterOperators[number];
 export function isFilterOperator(v:unknown):v is Operator{return filterOperators.some(op=>v===op);}
 export type Predicate={column:string;op:Operator;text:string;end?:string};
-type Dialect='sqlite'|'mysql'|'postgres'|'oracle';
-function identifier(value:string,dialect:Dialect){
-  const quote=dialect==='mysql'?'\x60':'"';
-  return quote+value.split(quote).join(quote+quote)+quote;
-}
-function literal(value:string,dialect:Dialect){
-  if(value.includes('\0'))throw new Error('NUL bytes cannot be represented in a SQL literal.');
-  // SQL modes disagree about backslash, so use a character expression in MySQL.
-  if(dialect==='mysql'&&value.includes('\\')){
-    const hex=Array.from(new TextEncoder().encode(value),b=>b.toString(16).padStart(2,'0')).join('');
-    return "CONVERT(X'"+hex+"' USING utf8mb4)";
+export function filterColumns(columns:readonly TableColumn[],query:string):TableColumn[]{
+  const trimmed=query.trim().toLowerCase();
+  if(!trimmed)return [...columns];
+  const tokens=trimmed.split(/\s+/).filter(Boolean);
+  const scored:Array<{col:TableColumn;rank:number;index:number}>=[];
+  for(let index=0;index<columns.length;index++){
+    const col=columns[index];
+    const name=col.name.toLowerCase();
+    const type=col.typeName.toLowerCase();
+    if(tokens.every(t=>name.includes(t))){
+      const rank=name===trimmed?0:name.startsWith(trimmed)?1:2;
+      scored.push({col,rank,index});
+    }else if(tokens.every(t=>name.includes(t)||type.includes(t))){
+      scored.push({col,rank:3,index});
+    }
   }
-  const escape=dialect==='postgres'&&value.includes('\\');
-  return (escape?'E':'')+"'"+(escape?value.replace(/\\/g,'\\\\'):value).replace(/'/g,"''")+"'";
+  scored.sort((a,b)=>a.rank-b.rank||a.index-b.index);
+  return scored.map(x=>x.col);
 }
+type Dialect=Driver;
+const identifier=(value:string,dialect:Dialect)=>quoteIdent(value,dialect);
+const literal=(value:string,dialect:Dialect)=>quoteLiteral(value,dialect);
 function obj(v:unknown):Record<string,unknown> {
   if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('Invalid table response.');
   return Object.fromEntries(Object.entries(v));
@@ -69,8 +78,7 @@ export function dataFilter(input:Predicate|Predicate[]|undefined,columns:TableCo
     if(predicate.op==='between')return ident+' BETWEEN '+value+' AND '+text(predicate.end);
     if(predicate.op==='contains'||predicate.op==='prefix'){
       if(!predicate.text)throw new Error('Enter a non-empty text filter.');
-      const needle=dialect==='postgres'?'STRPOS(CAST('+ident+' AS TEXT), '+value+')':
-        'INSTR('+ident+', '+value+')';
+      const needle=positionOf(ident,value,dialect);
       return needle+(predicate.op==='contains'?' > 0':' = 1');
     }
     throw new Error('Unknown filter operator.');

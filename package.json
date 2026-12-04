@@ -21,6 +21,7 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onView:vscode-db.sources",
+    "onView:vscode-db.consoles",
     "onLanguage:sql"
   ],
   "capabilities": {
@@ -50,7 +51,8 @@
       },
       {
         "command": "vscode-db.query",
-        "title": "VS Code DB: Run Selected or Current SQL"
+        "title": "VS Code DB: Run Selected or Current SQL",
+        "icon": "$(play)"
       },
       {
         "command": "vscode-db.check",
@@ -114,6 +116,118 @@
       {
         "command": "vscode-db.openObject",
         "title": "VS Code DB: View Object Definition"
+      },
+      {
+        "command": "vscode-db.duplicate",
+        "title": "VS Code DB: Duplicate Connection"
+      },
+      {
+        "command": "vscode-db.newFolder",
+        "title": "VS Code DB: New Connection Folder",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "vscode-db.renameFolder",
+        "title": "VS Code DB: Rename Folder"
+      },
+      {
+        "command": "vscode-db.deleteFolder",
+        "title": "VS Code DB: Delete Folder"
+      },
+      {
+        "command": "vscode-db.moveToFolder",
+        "title": "VS Code DB: Move Connection to Folder"
+      },
+      {
+        "command": "vscode-db.createDatabase",
+        "title": "VS Code DB: Create Database (PostgreSQL)"
+      },
+      {
+        "command": "vscode-db.dropDatabase",
+        "title": "VS Code DB: Drop Database (PostgreSQL)"
+      },
+      {
+        "command": "vscode-db.explainPlan",
+        "title": "VS Code DB: Explain Plan",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "vscode-db.showDiagram",
+        "title": "VS Code DB: Show ER Diagram",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "vscode-db.showDiagramSelectTables",
+        "title": "VS Code DB: Show ER Diagram (Choose Tables)…",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "vscode-db.compareSchemas",
+        "title": "VS Code DB: Compare Schemas",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "vscode-db.showOutput",
+        "title": "VS Code DB: Show Database Log",
+        "icon": "$(output)"
+      },
+      {
+        "command": "vscode-db.copyReference",
+        "title": "VS Code DB: Copy Qualified Name"
+      },
+      {
+        "command": "vscode-db.generateSql",
+        "title": "VS Code DB: Generate SQL Script…"
+      },
+      {
+        "command": "vscode-db.truncateTable",
+        "title": "VS Code DB: Truncate Table…"
+      },
+      {
+        "command": "vscode-db.dropTable",
+        "title": "VS Code DB: Drop Table / View…"
+      },
+      {
+        "command": "vscode-db.renameTable",
+        "title": "VS Code DB: Rename Table…"
+      },
+      {
+        "command": "vscode-db.clearHistory",
+        "title": "VS Code DB: Clear Query History"
+      },
+      {
+        "command": "vscode-db.openConsole",
+        "title": "VS Code DB: Open SQL Console"
+      },
+      {
+        "command": "vscode-db.renameConsole",
+        "title": "VS Code DB: Rename SQL Console",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "vscode-db.deleteConsole",
+        "title": "VS Code DB: Delete SQL Console",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "vscode-db.refreshConsoles",
+        "title": "VS Code DB: Refresh Query Consoles",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vscode-db.searchTables",
+        "title": "VS Code DB: Search Tables",
+        "icon": "$(search)"
+      },
+      {
+        "command": "vscode-db.filterTables",
+        "title": "VS Code DB: Filter Tables in Tree",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "vscode-db.clearTableFilter",
+        "title": "VS Code DB: Clear Table Filter",
+        "icon": "$(clear-all)"
       }
     ],
     "keybindings": [
@@ -121,6 +235,12 @@
         "command": "vscode-db.query",
         "key": "ctrl+enter",
         "mac": "cmd+enter",
+        "when": "editorTextFocus && editorLangId == sql"
+      },
+      {
+        "command": "vscode-db.explainPlan",
+        "key": "ctrl+shift+e",
+        "mac": "cmd+shift+e",
         "when": "editorTextFocus && editorLangId == sql"
       }
     ],
@@ -138,31 +258,81 @@
         {
           "id": "vscode-db.sources",
           "name": "Connections"
+        },
+        {
+          "id": "vscode-db.consoles",
+          "name": "Query Consoles"
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "vscode-db.consoles",
+        "contents": "No SQL consoles yet.\n[New SQL Console](command:vscode-db.newConsole)"
+      }
+    ],
     "menus": {
       "view/title": [
+        {
+          "command": "vscode-db.searchTables",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@0"
+        },
+        {
+          "command": "vscode-db.filterTables",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@0b"
+        },
+        {
+          "command": "vscode-db.clearTableFilter",
+          "when": "view == vscode-db.sources && vscode-db.tableFilterActive",
+          "group": "navigation@0c"
+        },
         {
           "command": "vscode-db.add",
           "when": "view == vscode-db.sources",
           "group": "navigation@1"
         },
         {
+          "command": "vscode-db.newFolder",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@2"
+        },
+        {
           "command": "vscode-db.refresh",
           "when": "view == vscode-db.sources",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vscode-db.showOutput",
+          "when": "view == vscode-db.sources",
+          "group": "navigation@4"
+        },
+        {
+          "command": "vscode-db.newConsole",
+          "when": "view == vscode-db.consoles",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscode-db.refreshConsoles",
+          "when": "view == vscode-db.consoles",
           "group": "navigation@2"
         }
       ],
       "view/item/context": [
         {
+          "command": "vscode-db.searchTables",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/ || view == vscode-db.sources && viewItem == vscodeDbSchema",
+          "group": "inline@0"
+        },
+        {
           "command": "vscode-db.newConsole",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource || view == vscode-db.sources && viewItem == vscodeDbSchema",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/ || view == vscode-db.sources && viewItem == vscodeDbSchema",
           "group": "inline@1"
         },
         {
           "command": "vscode-db.edit",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
           "group": "inline@2"
         },
         {
@@ -176,36 +346,163 @@
           "group": "navigation@2"
         },
         {
+          "command": "vscode-db.generateSql",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vscode-db.showDiagram",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSchema || view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "tools@1"
+        },
+        {
+          "command": "vscode-db.showDiagramSelectTables",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSchema || view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "tools@1b"
+        },
+        {
+          "command": "vscode-db.compareSchemas",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSchema",
+          "group": "tools@2"
+        },
+        {
+          "command": "vscode-db.copyReference",
+          "when": "view == vscode-db.sources && (viewItem == vscodeDbSchema || viewItem == vscodeDbTable || viewItem == vscodeDbColumn || viewItem == vscodeDbObject)",
+          "group": "tools@3"
+        },
+        {
+          "command": "vscode-db.renameTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "modify@1"
+        },
+        {
+          "command": "vscode-db.truncateTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "modify@2"
+        },
+        {
+          "command": "vscode-db.dropTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "group": "modify@3"
+        },
+        {
+          "command": "vscode-db.queryHistory",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
+          "group": "connection@0"
+        },
+        {
+          "command": "vscode-db.clearHistory",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
+          "group": "connection@0b"
+        },
+        {
           "command": "vscode-db.testConnection",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
           "group": "connection@1"
         },
         {
+          "command": "vscode-db.duplicate",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
+          "group": "connection@1b"
+        },
+        {
+          "command": "vscode-db.moveToFolder",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
+          "group": "connection@1c"
+        },
+        {
           "command": "vscode-db.disconnect",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
           "group": "connection@2"
         },
         {
           "command": "vscode-db.remove",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/",
           "group": "connection@3"
         },
         {
-          "command": "vscode-db.queryHistory",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSource",
-          "group": "connection@0"
+          "command": "vscode-db.createDatabase",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSourcePostgres",
+          "group": "database@1"
+        },
+        {
+          "command": "vscode-db.dropDatabase",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbSourcePostgres",
+          "group": "database@2"
+        },
+        {
+          "command": "vscode-db.renameFolder",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbFolder",
+          "group": "folder@1"
+        },
+        {
+          "command": "vscode-db.deleteFolder",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbFolder",
+          "group": "folder@2"
         },
         {
           "command": "vscode-db.openObject",
           "when": "view == vscode-db.sources && viewItem == vscodeDbObject",
           "group": "navigation@1"
+        },
+        {
+          "command": "vscode-db.newConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleGroup",
+          "group": "inline@1"
+        },
+        {
+          "command": "vscode-db.renameConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "inline@1"
+        },
+        {
+          "command": "vscode-db.deleteConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "inline@2"
+        },
+        {
+          "command": "vscode-db.openConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscode-db.renameConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "modify@1"
+        },
+        {
+          "command": "vscode-db.deleteConsole",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "modify@2"
         }
       ],
       "editor/title": [
         {
+          "command": "vscode-db.query",
+          "when": "editorLangId == sql",
+          "group": "navigation@18"
+        },
+        {
+          "command": "vscode-db.explainPlan",
+          "when": "editorLangId == sql",
+          "group": "navigation@19"
+        },
+        {
           "command": "vscode-db.newConsole",
           "when": "editorLangId == sql",
           "group": "navigation@20"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "vscode-db.query",
+          "when": "editorLangId == sql",
+          "group": "vscodeDb@1"
+        },
+        {
+          "command": "vscode-db.explainPlan",
+          "when": "editorLangId == sql",
+          "group": "vscodeDb@2"
         }
       ]
     },
@@ -246,6 +543,23 @@
           "maximum": 262144,
           "default": 32768,
           "description": "Maximum UTF-16 units captured per query cell. Cells above the cap only show a prefix; no query is automatically rerun."
+        },
+        "vscode-db.confirmUnsafeStatements": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask for confirmation before running DELETE/UPDATE without WHERE, TRUNCATE, or DROP statements on writable connections."
+        },
+        "vscode-db.promptParameters": {
+          "type": "boolean",
+          "default": true,
+          "description": "Prompt for values when running SQL containing :param or ${param} placeholders."
+        },
+        "vscode-db.maxStatements": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000,
+          "default": 500,
+          "description": "Maximum number of SQL statements allowed in a single execution batch."
         }
       }
     }

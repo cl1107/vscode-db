@@ -10,7 +10,7 @@ export type CatalogObject={kind:'catalogObject';id:string;label:string;detail?:s
 export type ObjectGroup={kind:'objectGroup';id:string;label:string;icon:string;children:CatalogObject[]};
 export type ObjectNode=ObjectGroup|CatalogObject;
 export type ObjectCommand='db_table_details'|'db_schema_objects'|'db_object_ddl';
-type Engine={objectCommand(cmd:ObjectCommand,args:Record<string,unknown>):Promise<unknown>};
+type Engine={objectCommand(cmd:ObjectCommand,args:Record<string,unknown>):Promise<unknown>;tableGrants?:Sidecar['tableGrants']};
 type RecordValue=Record<string,unknown>;
 function record(x:unknown):x is RecordValue{return typeof x==='object'&&x!==null&&!Array.isArray(x);}
 function rows(x:unknown):RecordValue[]{return Array.isArray(x)?x.filter(record):[];}
@@ -70,8 +70,18 @@ export async function tableObjectNodes(engine:Engine,address:TableAddress):Promi
     triggers.push(leaf(address,'Triggers',name,[str(trigger.timing),str(trigger.events)].filter(Boolean).join(' · '),'zap',
       {kind:'ddl',objectKind:'trigger',name,address}));
   }
+  const grants:CatalogObject[]=[];
+  if(engine.tableGrants){
+    const rawGrants=await engine.tableGrants(address.id,address.schema,address.table).catch(()=>[]);
+    for(const [i,g] of rawGrants.entries()){
+      const detail=`${g.privilege}${g.grantable?' (WITH GRANT OPTION)':''}`;
+      const summary=`Grant on ${table}\nGrantee: ${g.grantee}\nPrivilege: ${g.privilege}\nGrantable: ${g.grantable?'Yes':'No'}${g.grantor?'\nGrantor: '+g.grantor:''}\n`;
+      grants.push(meta(address,'Grants',`${g.grantee} · ${g.privilege}`,detail,'shield',summary,String(i)));
+    }
+  }
   return [...group(address,'Indexes','list-ordered',indexes),...group(address,'Constraints','key',constraints),
-    ...group(address,'Foreign Keys','references',foreign),...group(address,'Triggers','zap',triggers)];
+    ...group(address,'Foreign Keys','references',foreign),...group(address,'Triggers','zap',triggers),
+    ...group(address,'Grants','shield',grants)];
 }
 
 export async function schemaObjectNodes(engine:Engine,address:Address):Promise<ObjectGroup[]>{

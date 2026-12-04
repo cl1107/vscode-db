@@ -24,3 +24,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 button.cell{background:transparent;color:var(--vscode-textLink-foreground);padding:0;text-align:left;white-space:pre;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 header button{margin-left:auto}
 button:disabled{opacity:.55;cursor:default}
+.row-hdr{cursor:pointer;user-select:none;text-align:right;min-width:2.5ch}
+th[data-selected=true],td[data-selected=true]{background:var(--vscode-editor-selectionBackground)}
+tr[data-row-selected=true] td{background:var(--vscode-list-activeSelectionBackground,var(--vscode-editor-selectionBackground));color:var(--vscode-list-activeSelectionForeground,inherit)}
+.copied{color:var(--vscode-testing-iconPassed,var(--vscode-foreground));font-size:.9em}
+.stmt-nav{max-height:92px;overflow:auto}
+.stmt-err{color:var(--vscode-errorForeground);border-color:var(--vscode-errorForeground)}
