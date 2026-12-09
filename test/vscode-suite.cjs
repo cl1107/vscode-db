@@ -42,6 +42,16 @@ exports.run=async()=>{
     assert.equal(consoleEditor.document.languageId,'sql');
     assert.equal(api.sql.get(consoleEditor.document).sourceId,source.id);
     assert.equal(api.sql.get(consoleEditor.document).schema,'main');
+    const commands=await vscode.commands.getCommands(true);
+    assert.ok(commands.includes('vscode-db.switchSchema'),'Expected vscode-db.switchSchema command to be registered');
+    const lenses=await vscode.commands.executeCommand('vscode.executeCodeLensProvider',consoleEditor.document.uri);
+    assert.ok(lenses.some(l=>l.command?.command==='vscode-db.switchSchema'&&l.command.title.includes('Schema: main')),
+      'Expected SQL header CodeLens to expose current schema switcher: '+JSON.stringify(lenses.map(l=>l.command)));
+    await api.sql.bindUri(consoleEditor.document.uri,source,undefined);
+    const defaultLenses=await vscode.commands.executeCommand('vscode.executeCodeLensProvider',consoleEditor.document.uri);
+    assert.ok(defaultLenses.some(l=>l.command?.command==='vscode-db.switchSchema'&&l.command.title.includes('Schema: main (default)')),
+      'Expected SQL header CodeLens to reflect default schema after bindUri');
+    await api.sql.bindUri(consoleEditor.document.uri,source,'main');
     await consoleEditor.edit(builder=>builder.insert(consoleEditor.selection.active,'SELECT t.val FROM test_rows t;'));
     const at=consoleEditor.document.positionAt(consoleEditor.document.getText().indexOf('t.val')+5);
     const completions=await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',consoleEditor.document.uri,at);

@@ -86,6 +86,11 @@
         "title": "VS Code DB: Bind SQL Connection and Schema"
       },
       {
+        "command": "vscode-db.switchSchema",
+        "title": "VS Code DB: Switch Schema",
+        "icon": "$(symbol-namespace)"
+      },
+      {
         "command": "vscode-db.openTable",
         "title": "VS Code DB: Open Table Data",
         "icon": "$(table)"
@@ -470,6 +475,11 @@
           "group": "navigation@1"
         },
         {
+          "command": "vscode-db.switchSchema",
+          "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
+          "group": "navigation@2"
+        },
+        {
           "command": "vscode-db.renameConsole",
           "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
           "group": "modify@1"
@@ -492,6 +502,11 @@
           "group": "navigation@19"
         },
         {
+          "command": "vscode-db.switchSchema",
+          "when": "editorLangId == sql",
+          "group": "navigation@19b"
+        },
+        {
           "command": "vscode-db.newConsole",
           "when": "editorLangId == sql",
           "group": "navigation@20"
@@ -507,6 +522,11 @@
           "command": "vscode-db.explainPlan",
           "when": "editorLangId == sql",
           "group": "vscodeDb@2"
+        },
+        {
+          "command": "vscode-db.switchSchema",
+          "when": "editorLangId == sql",
+          "group": "vscodeDb@3"
         }
       ]
     },
@@ -578,6 +598,11 @@
           "maximum": 5000,
           "default": 500,
           "description": "Maximum number of SQL statements allowed in a single execution batch."
+        },
+        "vscode-db.showEditorCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a clickable connection and schema header bar (CodeLens) at the top of SQL editors."
         }
       }
     }

@@ -28,13 +28,16 @@ export class SqlContexts implements vscode.Disposable {
     await this.ext.globalState.update('db.sqlBindings',all);
     this.changed.fire();
   }
-  async bind(document:vscode.TextDocument,source:Source,schema?:string) {
-    const key=document.uri.toString();
-    const value:SqlBinding={sourceId:source.id,schema,console:this.get(document)?.console};
+  async bindUri(uri:vscode.Uri,source:Source,schema?:string) {
+    const key=uri.toString();
+    const value:SqlBinding={sourceId:source.id,schema,console:this.bindings.get(key)?.console};
     this.bindings.delete(key);
     this.bindings.set(key,value);
     await this.save();
     return value;
+  }
+  async bind(document:vscode.TextDocument,source:Source,schema?:string) {
+    return this.bindUri(document.uri,source,schema);
   }
   async forgetSource(id:string) {
     for(const [key,binding] of this.bindings)if(binding.sourceId===id)this.bindings.delete(key);

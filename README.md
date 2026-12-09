@@ -19,6 +19,8 @@ npm run build
 
 ### v0.4 对齐 OpenIDEA 的核心数据库工作流
 
+- **SQL Console 快捷切换 Schema 与 Consoles 视图**：新增独立命令 **VS Code DB: Switch Schema**，已绑定连接的 Console 可一步弹出 Schema 模糊搜索列表（标记当前项、MySQL/ClickHouse/SQLite 默认库提示、内置缓存与一键刷新，并附带切换连接入口，不绑定默认快捷键）。支持从 SQL 编辑器顶部 **CodeLens**（`连接名 | Schema: xxx | Run`，可通过 `vscode-db.showEditorCodeLens` 开关）、编辑器右上角工具栏图标/右键菜单、左下角**两段式状态栏**（连接与 Schema 独立点击）及 **Query Consoles** 侧边栏视图直接切换；右侧 **SQL Results**、**Explain Plan** 与执行进度条同步展示当前 `连接名 · schema`，并支持冷启动自动恢复已绑定连接状态。
+- **表搜索、树过滤与网格多格式复制**：Connections 视图支持 **Search Tables**（跨 Schema 模糊检索表/视图并直达表数据或 DDL）与 **Filter Tables in Tree**；表格与结果网格内置列选择器、选区聚合统计（Count / Sum / Avg / Min / Max）及多格式复制菜单（TSV / CSV / One-Row / SQL `INSERT`・`UPDATE`・`DELETE` / JSON / Markdown）。
 - **驱动、颜色与 SSH 隧道**：连接表单新增 **SQL Server** 和 **ClickHouse** 驱动，支持连接配色（如红色标识生产库，同步显示在树图标和状态栏）、备注，以及内置 **SSH 隧道**（支持 OpenSSH config/agent、私钥和密码，凭据存在 SecretStorage，内置 **Test SSH Tunnel** 与未知主机指纹信任确认）。支持 **Duplicate Connection** 快速复制连接配置。
 - **连接分组与 PostgreSQL 库管理**：支持在 Connections 视图新建、重命名、删除文件夹并移动连接；PostgreSQL 连接支持新建和删除数据库（预览 SQL 并弹窗确认）。
 - **Explain Plan（执行计划）**：SQL 编辑器按 `Cmd/Ctrl+Shift+E` 或标题栏图标即可查看层级执行计划树与节点属性，支持复制为文本或 JSON。
@@ -42,7 +44,7 @@ npm run build
 | --- | --- |
 | P0 连接 | 左侧 **Connections → +**。表单内可以反复点 **Test Connection**，失败会保留输入。测试使用独立后端进程，不影响已有查询或事务；可不测试直接保存。已有连接点笔形图标编辑。默认只读，可明确切为可写。 |
 | P1 对象树 | 展开连接，按 Schema → 表／视图 → 字段查看结构。 |
-| P2 SQL Console | 在某个连接或 Schema 上点击终端图标。Console 是持久保存的原生 SQL 文件，状态栏可切换连接和 Schema；普通 SQL 文件也可绑定。按 `Cmd/Ctrl+Enter` 执行选区或光标所在语句，在右侧看结果、错误或受影响行数。 |
+| P2 SQL Console | 在某个连接或 Schema 上点击终端图标，或在 **Query Consoles** 视图管理持久 SQL 文件。编辑器顶部 CodeLens、右上角工具栏图标、两段式状态栏与 Consoles 视图均可一步快捷切换 Schema；普通 SQL 文件也可绑定。按 `Cmd/Ctrl+Enter` 执行选区或光标所在语句，在右侧看结果、错误或受影响行数。 |
 | P3 表数据 | 点击表名打开表格。支持服务端分页、排序和组合筛选。 |
 | P4 SQL 编辑 | 已连接的 SQL 文件提供 Schema、表、列、别名与关键字补全。可取消长查询；在可写连接的 Console 中，用命令面板切手动提交、提交或回滚。 |
 | P5 编辑与导出 | 表格可暂存改单元格、新增和按主键删除，检查后显式保存。可查看 DDL，导出当前页或全部筛选结果为 CSV。 |
