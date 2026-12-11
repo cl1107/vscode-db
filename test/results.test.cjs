@@ -2,7 +2,7 @@ const assert=require('node:assert/strict');
 const {test}=require('node:test');
 const {once}=require('node:events');
 const {execFileSync}=require('node:child_process');
-const {mkdtemp,rm}=require('node:fs/promises');
+const {mkdtemp,readFile,rm}=require('node:fs/promises');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const {Sidecar,RpcFrameGuard}=require('../dist/sidecar.js');
@@ -66,20 +66,25 @@ test('official sidecar captures SQL only once, reports both row and cell caps, a
   }
 });
 
-test('result workspace isolates documents, preserves pinned runs, and exports the selected snapshot',async()=>{
-  const fixture=await mkdtemp(join(tmpdir(),'vscode-db-workbench-'));
-  const {readFile}=require('node:fs/promises');
+function loadResultModule(file,fake){
   const {buildSync}=require('esbuild');
   const {resolve}=require('node:path');
   const code=buildSync({
-    entryPoints:[resolve(__dirname,'../src/results.ts')],bundle:true,platform:'node',format:'cjs',
+    entryPoints:[resolve(__dirname,'../src',file)],bundle:true,platform:'node',format:'cjs',
     external:['vscode'],write:false
   }).outputFiles[0].text;
-  const panels=[],toasts=[];
+  const mod={exports:{}};
+  new Function('module','exports','require',code)(mod,mod.exports,name=>name==='vscode'?fake:require(name));
+  return mod.exports;
+}
+
+function workbenchFixture(fixture){
+  const panels=[],toasts=[],clipboard=[];
   const uri=(fsPath)=>({scheme:'file',fsPath,toString:()=>fsPath});
   const fake={
     Uri:{file:uri,joinPath:(base,file)=>uri(join(base.fsPath,file))},
     ViewColumn:{Beside:-2},ProgressLocation:{Notification:15},
+    env:{clipboard:{async writeText(text){clipboard.push(text);}}},
     window:{
       createWebviewPanel(_type,label){
         let received,disposer;
@@ -94,14 +99,36 @@ test('result workspace isolates documents, preserves pinned runs, and exports th
       showInformationMessage(message){toasts.push(message);}
     }
   };
-  const mod={exports:{}};
-  new Function('module','exports','require',code)(mod,mod.exports,name=>name==='vscode'?fake:require(name));
-  const view=new mod.exports.ResultWorkbench({extensionUri:uri(fixture)});
+  const {ResultWorkbench}=loadResultModule('results.ts',fake);
+  const view=new ResultWorkbench({extensionUri:uri(fixture)});
   const getState=panel=>panel.messages.filter(x=>x.kind==='state').at(-1);
   const until=async fn=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}assert.fail('Workbench did not update');};
-  const outcome=(text)=>[{kind:'rows',sql:'SELECT fixture',grid:{...sample,rows:[[text],['second']],hasMore:false,truncated:0,cutCells:[]}}];
+  return {view,panels,toasts,clipboard,getState,until};
+}
+
+test('JSON preview adds indentation without changing source tokens',()=>{
+  const {formatJsonPreview}=loadResultModule('webview/json-preview.ts');
+  const input=String.raw`{"id":9007199254740993,"id":-0,"items":[{"escaped":"a\"b\n"},true,null,{},[]],"n":1e+30}`;
+  const lines=formatJsonPreview(input);
+  const text=lines.map(line=>line.map(token=>token.text).join('')).join('\n');
+  assert.equal(text,[
+    '{','  "id": 9007199254740993,','  "id": -0,','  "items": [','    {',
+    String.raw`      "escaped": "a\"b\n"`,'    },','    true,','    null,','    {},','    []','  ],','  "n": 1e+30','}'
+  ].join('\n'));
+  assert.equal(lines.flat().find(token=>token.text==='"id"').kind,'key');
+  assert.equal(formatJsonPreview('{"id":'),undefined);
+  assert.equal(formatJsonPreview('plain text'),undefined);
+});
+
+test('result workspace isolates documents, preserves pinned runs, and exports the selected snapshot',async()=>{
+  const fixture=await mkdtemp(join(tmpdir(),'vscode-db-workbench-'));
+  const {view,panels,toasts,clipboard,getState,until}=workbenchFixture(fixture);
+  const outcome=(text)=>[{kind:'rows',sql:'SELECT field FROM app.fixture',grid:{...sample,rows:[[text],['second']],hasMore:false,truncated:0,cutCells:[]}}];
   try{
-    view.show('a','same.sql','one',outcome('first-A'),1);
+    const captured=outcome('first-A');
+    captured[0].grid.cutCells=[{row:0,column:0,length:90}];
+    captured[0].grid.truncated=1;
+    view.show('a','same.sql','one',captured,1,'mysql');
     const first=panels[0],id=getState(first).runId;
     first.send({kind:'pin',runId:id});
     await until(()=>getState(first).runs[0].pinned);
@@ -113,13 +140,97 @@ test('result workspace isolates documents, preserves pinned runs, and exports th
     first.send({kind:'run',id});
     await until(()=>getState(first).runId===id);
     assert.equal(getState(first).detail.rows[0][0].value,'first-A');
+    const copyInsert={kind:'copy',runId:id,statement:0,format:'insert'};
+    first.send(copyInsert);
+    await until(()=>first.messages.some(message=>message.kind==='error'&&/truncated values/.test(message.message)));
+    assert.deepEqual(clipboard,[]);
     first.send({kind:'page',runId:id,statement:0,direction:'next'});
     await until(()=>getState(first).detail.index===1);
     assert.equal(getState(first).detail.rows[0][0].value,'second');
-    first.send({kind:'csv',runId:id,statement:0,scope:'capture'});
+    first.send(copyInsert);
     await until(()=>toasts.length===1);
+    assert.deepEqual(clipboard,["INSERT INTO `app`.`fixture` (`field`) VALUES ('second');"]);
+    first.send({kind:'csv',runId:id,statement:0,scope:'capture'});
+    await until(()=>toasts.length===2);
     assert.equal(await readFile(join(fixture,'test.csv'),'utf8'),'"field"\r\n"first-A"\r\n"second"\r\n');
   }finally{
     view.dispose();await rm(fixture,{recursive:true,force:true});
   }
 });
+
+test('SELECT edit targets require direct projections from one base table',()=>{
+  const {resultSelect}=loadResultModule('result-edit.ts');
+  assert.ok(resultSelect('SELECT p.id AS row_id, p.name FROM app.people AS p WHERE p.id > 0 ORDER BY p.id LIMIT 10;','mysql'));
+  assert.ok(resultSelect('SELECT p.* FROM main."person records" p','sqlite'));
+  for(const sql of [
+    'WITH c AS (SELECT * FROM people) SELECT * FROM c',
+    'SELECT a.id, b.name FROM people a JOIN other b ON a.id=b.id',
+    'SELECT id, name FROM people, other',
+    'SELECT id AS name, name FROM people UNION SELECT id, name FROM other',
+    'SELECT id, max(name) AS name FROM people GROUP BY id',
+    'SELECT id, name FROM (SELECT * FROM people) p',
+    'SELECT DISTINCT id, name FROM people',
+    'SELECT id, name FROM people /*! UNION SELECT id, name FROM other */',
+    'SELECT id, name FROM people; SELECT id, name FROM other'
+  ])assert.equal(resultSelect(sql,'mysql'),undefined,sql);
+});
+
+test('SELECT edits persist by the original composite primary key and keep stale edits staged',
+  {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:15_000},async()=>{
+    const fixture=await mkdtemp(join(tmpdir(),'vscode-db-result-edits-'));
+    const {view,panels,getState,until}=workbenchFixture(fixture);
+    const file=join(fixture,'data.sqlite');
+    const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(fixture,'state')});
+    const source={id:'result-edit',name:'Result edit fixture',driver:'sqlite',file,readOnly:false};
+    const query=text=>db.query({id:source.id,text,from:0,to:text.length,maxRows:2,capture:{rows:20,cellUnits:512}});
+    const sql='SELECT p.id AS row_id, p.tenant, p.name FROM people p ORDER BY p.tenant';
+    try{
+      execFileSync('sqlite3',[file,`
+        CREATE TABLE people (id INTEGER, tenant INTEGER, name TEXT, PRIMARY KEY(id, tenant));
+        INSERT INTO people VALUES (9007199254740993, 1, 'first'), (9007199254740993, 2, 'second');
+      `]);
+      await db.saveSource(source);
+      await db.connect(source);
+      const outcomes=await query(sql);
+      const editing={db,source,revision:db.revision,beforeWrite(){},refresh:async text=>(await query(text))[0].grid,onSaved(){}};
+      view.show('edit','edit.sql',source.name,outcomes,1,'sqlite',editing);
+      const [panel]=panels;
+      const runId=getState(panel).runId;
+      const send=(kind,payload={})=>panel.send({kind,runId,statement:0,...payload});
+      assert.equal(getState(panel).detail.editable,true);
+      send('page',{direction:'next'});
+      await until(()=>getState(panel).detail.index===1);
+      send('edit');
+      await until(()=>getState(panel).detail.edit);
+      const firstEdit=getState(panel).detail.edit;
+      assert.deepEqual(firstEdit.cells,[[false,false,'second']]);
+      send('saveEdits',{editId:firstEdit.id,changes:[{row:0,column:0,value:'1'}]});
+      await until(()=>panel.messages.some(message=>message.kind==='error'&&/unsupported for result editing/.test(message.message)));
+      send('saveEdits',{editId:firstEdit.id,changes:[{row:0,column:2,value:"O'Reilly"}]});
+      await until(()=>getState(panel).detail.rows[0]?.[2].value==="O'Reilly"&&!getState(panel).busy);
+      assert.deepEqual((await query(sql))[0].grid.rows,[['9007199254740993','1','first'],['9007199254740993','2',"O'Reilly"]]);
+      assert.equal(getState(panel).detail.edit,undefined);
+
+      send('edit');
+      await until(()=>getState(panel).detail.edit);
+      const secondEdit=getState(panel).detail.edit;
+      execFileSync('sqlite3',[file,"UPDATE people SET name='concurrent' WHERE tenant=2"]);
+      send('saveEdits',{editId:secondEdit.id,changes:[{row:0,column:2,value:null}]});
+      await until(()=>panel.messages.some(message=>message.kind==='error'&&/changed 0/.test(message.message)));
+      assert.equal(getState(panel).detail.edit.id,secondEdit.id);
+      assert.equal((await query(sql))[0].grid.rows[1][2],'concurrent');
+      send('discardEdits',{editId:secondEdit.id});
+      await until(()=>!getState(panel).detail.edit);
+
+      const missingKey=await query('SELECT id, name FROM people');
+      view.show('edit','edit.sql',source.name,missingKey,2,'sqlite',editing);
+      panel.send({kind:'edit',runId:getState(panel).runId,statement:0});
+      await until(()=>panel.messages.some(message=>message.kind==='error'&&/every supported primary key/.test(message.message)));
+      assert.equal(getState(panel).detail.edit,undefined);
+    }finally{
+      view.dispose();
+      await db.stop();
+      await rm(fixture,{recursive:true,force:true});
+    }
+  }
+);

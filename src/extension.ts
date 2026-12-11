@@ -1284,6 +1284,9 @@ export function activate(context:vscode.ExtensionContext) {
       const {source,binding}=target;
       const db=engine(),tx=validManual(txKey(source,binding),db);
       const maxRows=settings().get<number>('maxRows',200);
+      const capture={rows:settings().get<number>('captureRows',1000),cellUnits:settings().get<number>('captureCellUnits',32768)};
+      const console=source.driver==='postgres'?binding.console:undefined;
+      const queryOptions={id:source.id,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined,capture};
 
       // Inspect statements in range for parameters & unsafe DML/DDL checks
       const previewStmts=await db.statements(source.id,text,from,to).catch(()=>[]);
@@ -1330,10 +1333,8 @@ export function activate(context:vscode.ExtensionContext) {
           if(!abort.signal.aborted)await connect(source,db);
           if(abort.signal.aborted)return [];
           if(tx)validManual(txKey(source,binding),db);
-          const console=source.driver==='postgres'?binding.console:undefined;
           return await db.query({
-            id:source.id,text,from,to,maxRows,maxStatements:settings().get<number>('maxStatements',500),schema:binding.schema,console,manual:console?Boolean(tx):undefined,
-            capture:{rows:settings().get<number>('captureRows',1000),cellUnits:settings().get<number>('captureCellUnits',32768)}
+            ...queryOptions,text,from,to,maxStatements:settings().get<number>('maxStatements',500)
           },abort.signal)
             .catch(error=>{if(abort.signal.aborted)return [];throw error;});
         } finally {cancel.dispose();}
@@ -1345,7 +1346,20 @@ export function activate(context:vscode.ExtensionContext) {
           owner=untitledResults.get(document)??randomUUID();
           untitledResults.set(document,owner);
         }
-        workbench.show(owner,basename(document.fileName)||'SQL',formatResultSourceLabel(source,binding.schema),outcomes,maxRows,source.driver);
+        workbench.show(owner,basename(document.fileName)||'SQL',formatResultSourceLabel(source,binding.schema),outcomes,maxRows,source.driver,tx?undefined:{
+          db,source,revision:db.revision,schema:binding.schema,
+          beforeWrite:()=>{
+            if(activeQuery)throw new Error('Wait for the current query to finish.');
+            requireNoManual(source.id);
+          },
+          refresh:async text=>{
+            const [result]=await db.query({...queryOptions,text,from:0,to:text.length,maxStatements:1});
+            if(result?.kind==='error')throw new Error(result.message);
+            if(result?.kind!=='rows')throw new Error('The SELECT did not return rows.');
+            return result.grid;
+          },
+          onSaved:(target,count)=>log.info(source.name,`Saved ${count} row(s) in ${target.schema}.${target.table} from SQL Results.`)
+        });
       }
       else if(abort.signal.aborted){
         log.warn(source.name,'Query cancelled.');

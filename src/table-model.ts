@@ -116,7 +116,7 @@ export function cellEditable(data:TableData,row:Cell[],column:number):boolean{
   const c=data.columns[column];
   return Boolean(c&&!c.primaryKey&&safeKeyType(c.typeName)&&rowEditable(data,row));
 }
-export function buildEdits(data:TableData,changes:CellChange[]):TableEdit[]{
+export function buildEdits(data:TableData,changes:CellChange[]):Update[]{
   const grouped=new Map<number,Update>();
   const keys=data.columns.map((c,i)=>({c,i})).filter(x=>x.c.primaryKey);
   const seen=new Set<string>();
