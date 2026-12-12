@@ -1,4 +1,4 @@
-import type {Driver} from './sidecar';
+import type {Driver,ForeignKey} from './sidecar';
 import {positionOf,quoteIdent,quoteLiteral} from './dialect';
 export type Cell=string|null;
 export type TableColumn={name:string;typeName:string;primaryKey:boolean};
@@ -12,6 +12,34 @@ export const filterOperators=['equals','null','notNull','gte','lte','between','c
 export type Operator=typeof filterOperators[number];
 export function isFilterOperator(v:unknown):v is Operator{return filterOperators.some(op=>v===op);}
 export type Predicate={column:string;op:Operator;text:string;end?:string};
+export type RelatedTarget={schema:string;table:string;filters:Predicate[]};
+
+const exactNumericType=/^(?:tinyint|smallint|int|integer|bigint|serial|smallserial|bigserial|number|numeric|decimal)(?:\b|\()/i;
+const exactNumericValue=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+const validFilterValue=(value:string)=>value.length<=1024&&!/[;\\\u0000-\u001f]/.test(value);
+
+export function referencedRows(
+  target:{schema:string;table:string},foreignKeys:ForeignKey[],page:TableData,rowIndex:number,driver:Driver
+):RelatedTarget[] {
+  const row=page.rows[rowIndex];
+  if(!row)return [];
+  const targets:RelatedTarget[]=[];
+  for(const key of foreignKeys){
+    if(key.schema!==target.schema||key.table!==target.table||!key.refTable||
+      !key.columns.length||key.columns.length>12||key.columns.length!==key.refColumns.length)continue;
+    // In v0.1.57 an implicit SQLite reference can report composite PK columns in declaration order.
+    if(driver==='sqlite'&&key.columns.length>1)continue;
+    const filters:Predicate[]=[];
+    for(const [index,name] of key.columns.entries()){
+      const position=page.columns.findIndex(column=>column.name===name);
+      const value=row[position];
+      if(typeof value!=='string'||!safeKeyType(page.columns[position].typeName)||!validFilterValue(value))break;
+      filters.push({column:key.refColumns[index],op:'equals',text:value});
+    }
+    if(filters.length===key.columns.length)targets.push({schema:key.refSchema,table:key.refTable,filters});
+  }
+  return targets;
+}
 export function filterColumns(columns:readonly TableColumn[],query:string):TableColumn[]{
   const trimmed=query.trim().toLowerCase();
   if(!trimmed)return [...columns];
@@ -63,16 +91,21 @@ export function dataFilter(input:Predicate|Predicate[]|undefined,columns:TableCo
   const dialect=engine===true?'mysql':engine===false?'sqlite':engine;
   const text=(value:unknown)=>{
     // The upstream filter adapter strips at the first semicolon, even inside literals.
-    if(typeof value!=='string'||/[;\\\u0000-\u001f]/.test(value)||value.length>1024)throw new Error('Filter value contains unsupported characters or is too long.');
+    if(typeof value!=='string'||!validFilterValue(value))throw new Error('Filter value contains unsupported characters or is too long.');
     return literal(value,dialect);
   };
   const clauses=filters.map(predicate=>{
-    if(!columns.some(c=>c.name===predicate.column)||/[;\u0000-\u001f]/.test(predicate.column))throw new Error('Invalid filter column.');
+    const column=columns.find(c=>c.name===predicate.column);
+    if(!column||/[;\u0000-\u001f]/.test(predicate.column))throw new Error('Invalid filter column.');
     const ident=identifier(predicate.column,dialect);
     if(predicate.op==='null')return ident+' IS NULL';
     if(predicate.op==='notNull')return ident+' IS NOT NULL';
     const value=text(predicate.text);
-    if(predicate.op==='equals')return ident+' = '+value;
+    if(predicate.op==='equals'){
+      const exactNumber=dialect==='mysql'&&predicate.text.length<=67&&
+        exactNumericType.test(column.typeName)&&exactNumericValue.test(predicate.text);
+      return ident+' = '+(exactNumber?predicate.text:value);
+    }
     if(predicate.op==='gte')return ident+' >= '+value;
     if(predicate.op==='lte')return ident+' <= '+value;
     if(predicate.op==='between')return ident+' BETWEEN '+value+' AND '+text(predicate.end);
@@ -112,17 +145,17 @@ export function rowEditable(data:TableData,row:Cell[]):boolean{
 export function safeKeyType(s:string){
   return /^(?:tinyint|smallint|int|integer|bigint|serial|smallserial|bigserial|number|numeric|decimal|varchar2?|nvarchar2?|char|nchar|text|uuid)(?:\b|\()/i.test(s)&&!/unsigned zerofill/i.test(s);
 }
-export function cellEditable(data:TableData,row:Cell[],column:number):boolean{
+export function cellEditable(data:TableData,row:Cell[],column:number,supported=safeKeyType):boolean{
   const c=data.columns[column];
-  return Boolean(c&&!c.primaryKey&&safeKeyType(c.typeName)&&rowEditable(data,row));
+  return Boolean(c&&!c.primaryKey&&supported(c.typeName)&&rowEditable(data,row));
 }
-export function buildEdits(data:TableData,changes:CellChange[]):Update[]{
+export function buildEdits(data:TableData,changes:CellChange[],supported=safeKeyType):Update[]{
   const grouped=new Map<number,Update>();
   const keys=data.columns.map((c,i)=>({c,i})).filter(x=>x.c.primaryKey);
   const seen=new Set<string>();
   for(const change of changes){
     const {row,column,value}=change;const source=data.rows[row];
-    if(!source||!cellEditable(data,source,column)||seen.has(JSON.stringify([row,column]))||
+    if(!source||!cellEditable(data,source,column,supported)||seen.has(JSON.stringify([row,column]))||
        (value!==null&&(value.length>65_536||value.includes('\0'))))throw new Error('Only supported non-key cells with a complete primary key can be updated.');
     seen.add(JSON.stringify([row,column]));
     if(source[column]===value)continue;

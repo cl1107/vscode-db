@@ -11,12 +11,13 @@ export type CopyFormat =
   |'rowsCsv'
   |'insert'
   |'update'
+  |'where'
   |'delete'
   |'json'
   |'markdown';
 
 export const copyFormats:readonly CopyFormat[]=[
-  'tsv','tsvHeader','csv','oneRow','rowsTsv','rowsCsv','insert','update','delete','json','markdown'
+  'tsv','tsvHeader','csv','oneRow','rowsTsv','rowsCsv','insert','update','delete','where','json','markdown'
 ];
 
 export function isCopyFormat(v:unknown):v is CopyFormat {
@@ -38,7 +39,7 @@ export type AggregationStats={
   max:number|null;
 };
 
-const NUMERIC_TYPE=/\b(int|integer|bigint|smallint|tinyint|mediumint|decimal|numeric|number|float|double|real|dec|fixed|money|serial|uint|int\d+|float\d+)\b/i;
+export const NUMERIC_TYPE=/\b(int|integer|bigint|smallint|tinyint|mediumint|decimal|numeric|number|float|double|real|dec|fixed|money|serial|uint|int\d+|float\d+)\b/i;
 const NUMERIC_VALUE=/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 
 function sqlValue(value:string|null,typeName:string,driver:Driver):string {
@@ -47,7 +48,7 @@ function sqlValue(value:string|null,typeName:string,driver:Driver):string {
   return literalOrNull(value,driver);
 }
 
-function tsvCell(value:string|null):string {
+export function tsvCell(value:string|null):string {
   return value===null?'':value.replace(/[\t\r\n]+/g,' ');
 }
 
@@ -160,6 +161,7 @@ export function formatGridCopy(
     }).join(' AND ');
   };
 
+  if(format==='where')return 'WHERE '+rows.map(r=>'('+whereClause(r)+')').join(' OR ');
   if(format==='update'){
     const setCols=columns.filter(ci=>!pkIndices.includes(ci));
     const chosenSet=setCols.length?setCols:columns;

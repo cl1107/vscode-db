@@ -59,8 +59,40 @@ exports.run=async()=>{
       'Connected schema completion should offer the real table column: '+JSON.stringify(completions.items.map(item=>item.label)));
     consoleEditor.selection=new vscode.Selection(new vscode.Position(2,0),new vscode.Position(2,0));
     await consoleEditor.edit(builder=>builder.replace(consoleEditor.document.lineAt(2).range,'SELECT value,NULL FROM test_rows;'));
-    await vscode.commands.executeCommand('vscode-db.query');
-    await findSoon(consoleEditor.document.fileName.split(/[\\/]/).at(-1)+' · SQL Results');
+    const selectedLine=consoleEditor.document.lineAt(2).range;
+    consoleEditor.selection=new vscode.Selection(selectedLine.end,selectedLine.start);
+    const selectionActions=async()=>{
+      const items=await vscode.commands.executeCommand('vscode.executeCodeLensProvider',consoleEditor.document.uri,20);
+      return items.filter(lens=>lens.command?.command==='vscode-db.selectionAction');
+    };
+    const actions=await selectionActions();
+    assert.deepEqual(actions.map(lens=>lens.command.arguments[0]),['query','explainPlan','copy']);
+    assert.ok(actions.every(lens=>lens.range.start.line===2));
+    const invoke=lens=>vscode.commands.executeCommand(lens.command.command,...lens.command.arguments);
+    consoleEditor.selection=new vscode.Selection(selectedLine.start,selectedLine.start);
+    assert.equal((await selectionActions()).length,0);
+    await invoke(actions[0]);
+    assert.equal(api.resultsVisible,false);
+    consoleEditor.selection=new vscode.Selection(selectedLine.start,selectedLine.end);
+    await invoke((await selectionActions())[0]);
+    const checkResults=async()=>{
+      const deadline=Date.now()+8000;
+      while(!api.resultsVisible&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
+      assert.ok(api.resultsVisible,'SQL Results panel did not load');
+      assert.ok(!vscode.window.tabGroups.all.some(group=>group.tabs.some(tab=>tab.label.endsWith('SQL Results'))));
+    };
+    await checkResults();
+    assert.equal(vscode.window.activeTextEditor?.document,consoleEditor.document);
+    const output=vscode.window.createOutputChannel('SQL panel test');
+    try{
+      output.show(true);
+      const deadline=Date.now()+5000;
+      while(api.resultsVisible&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
+      assert.equal(api.resultsVisible,false,'Switching to Output must hide SQL Results in the same panel');
+    }finally{
+      output.dispose();
+    }
+    await vscode.commands.executeCommand('workbench.action.closePanel');
     const tableObjects=(await api.provider.getChildren(table)).find(x=>x.kind==='tableObjects');
     assert.ok(tableObjects);
     const constraints=(await api.provider.getChildren(tableObjects)).find(x=>x.label==='Constraints');
@@ -76,11 +108,8 @@ exports.run=async()=>{
     const text='SELECT value, NULL FROM test_rows;';
     const data=await db.query({id:source.id,text,from:0,to:text.length,maxRows:20});
     assert.deepEqual(data[0].grid.rows,[['9007199254740993',null]]);
-    api.showResults(source.name,data);
-    const hasResults=()=>vscode.window.tabGroups.all.some(g=>g.tabs.some(t=>t.label==='SQL Results'&&t.input instanceof vscode.TabInputWebview));
-    const deadline=Date.now()+5000;
-    while(!hasResults()&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
-    assert.ok(hasResults(),'Results Webview tab did not open.');
+    await api.showResults(source.name,data);
+    await checkResults();
     console.log('Extension Development Host: connection editor, bound SQL console, metadata completion, SQL result, table Webview and DDL passed.');
   }finally{
     db?.dispose();

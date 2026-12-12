@@ -4,10 +4,11 @@ import {cellEditable,rowEditable,safeKeyType,isFilterOperator,type Coord,type Ce
 import {computeAggregation,type CopyFormat} from '../grid-copy';
 import {CopyMenu} from './CopyMenu';
 import {ColumnPicker} from './ColumnPicker';
+import {GridActions} from './GridActions';
 import './table.css';
 declare function acquireVsCodeApi():{postMessage(message:unknown):void};
 const vscode=acquireVsCodeApi();
-type Snapshot={kind:'page';name:string;data:TableData;writable:boolean;revision:number;limit:number;filters:Predicate[];sort?:{column:string;descending:boolean}};
+type Snapshot={kind:'page';name:string;data:TableData;writable:boolean;revision:number;limit:number;filters:Predicate[];hasReferences:boolean;sort?:{column:string;descending:boolean}};
 type GridSelection={rows:number[];columns:number[];anchor:Coord;focus:Coord};
 
 function range(a:number,b:number):number[] {
@@ -135,22 +136,29 @@ function App(){
   const undoRow=(row:number)=>setChanges(prev=>new Map([...prev].filter(([,change])=>change.row!==row)));
   const blocked=busy||dirty;
   return <main>
-    <header><div><h1>{name}</h1><small>{writable?'Editable cells require a primary key':'Read-only table'} · {data.rows.length?data.offset+1:0}–{data.offset+data.rows.length}</small></div><div className="group">
+    <header><div><h1>{name}</h1><small>{writable?'Editable cells require a primary key':'Read-only table'}</small></div><div className="group">
       <button disabled={busy} onClick={()=>send('ddl',{},false)}>View DDL</button>
-      <button disabled={blocked} onClick={()=>send('csv',{},false)}>Export current page</button>
-      <button disabled={blocked} onClick={()=>send('csvAll')}>Export all filtered rows</button>
+      <GridActions label="Export" disabled={blocked} actions={[
+        {label:'Current page as CSV',run:()=>send('csv',{},false)},
+        {label:'All filtered rows as CSV',run:()=>send('csvAll')},
+      ]}/>
     </div></header>
     <form className="group" onSubmit={e=>{e.preventDefault();if(column)send('filter',{filters:[...snapshot.filters,{column,op,text:value,end}]});}}>
       <ColumnPicker columns={data.columns} value={column} disabled={blocked} onChange={setColumn}/>
       <select aria-label="Filter operator" value={op} onChange={e=>{if(isFilterOperator(e.target.value))setOp(e.target.value);}} disabled={blocked}>
         <option value="equals">Equals</option><option value="gte">At least (≥)</option><option value="lte">At most (≤)</option><option value="between">Between</option><option value="contains">Contains literal text</option><option value="prefix">Starts with literal text</option><option value="null">Is NULL</option><option value="notNull">Is not NULL</option>
       </select>
-      <input aria-label={op==='between'?'From':'Filter value'} value={value} onChange={e=>setValue(e.target.value)} disabled={blocked||op==='null'||op==='notNull'}/>
+      {op!=='null'&&op!=='notNull'&&<input aria-label={op==='between'?'From':'Filter value'} value={value} onChange={e=>setValue(e.target.value)} disabled={blocked}/>}
       {op==='between'&&<input aria-label="To" value={end} onChange={e=>setEnd(e.target.value)} disabled={blocked}/>}
       <button disabled={blocked||!column||snapshot.filters.length>=12}>{snapshot.filters.length?'Add AND condition':'Apply filter'}</button>
       <button type="button" disabled={blocked||!snapshot.filters.length} onClick={()=>send('filter',{filters:[]})}>Clear filters</button>
     </form>
-    {snapshot.filters.length>0&&<div className="group" aria-label="Applied filters">{snapshot.filters.map((f,i)=><button key={i} title="Remove condition" disabled={blocked} onClick={()=>send('filter',{filters:snapshot.filters.filter((_,j)=>j!==i)})}>{i?'AND ':''}{f.column} {f.op} {f.op==='null'||f.op==='notNull'?'':f.text}{f.op==='between'?' … '+f.end:''} ×</button>)}</div>}
+    {snapshot.filters.length>0&&<div className="group" role="group" aria-label="Applied filters">{snapshot.filters.map((f,i)=>{
+      const description=f.op==='null'?`${f.column} is NULL`:f.op==='notNull'?`${f.column} is not NULL`:
+        `${f.column} ${{equals:'=',gte:'≥',lte:'≤',between:'between',contains:'contains',prefix:'starts with'}[f.op]} ${JSON.stringify(f.text)}${f.op==='between'?' and '+JSON.stringify(f.end):''}`;
+      return <button className="filter-chip" key={i} title={description} aria-label={`Remove filter: ${description}`} disabled={blocked}
+        onClick={()=>send('filter',{filters:snapshot.filters.filter((_,j)=>j!==i)})}>{description} ×</button>;
+    })}</div>}
     <div className="group">
       <button disabled={blocked||data.offset===0} onClick={()=>send('page',{direction:'previous'})}>Previous</button>
       <button disabled={blocked||!data.hasMore} onClick={()=>send('page',{direction:'next'})}>Next</button>
@@ -162,18 +170,29 @@ function App(){
       {dirty&&<><button disabled={busy} className="primary" onClick={()=>send('save',{changes:[...changes.values()],deleted:[...deleted],inserts:inserts.map(row=>Object.entries(row).map(([column,value])=>({column:Number(column),value})))})}>Save changes</button>
       <button disabled={busy} onClick={discard}>Discard changes</button></>}
       {selection&&<><button disabled={busy} onClick={()=>copySelection('tsv')}>Copy TSV</button><button disabled={busy} onClick={()=>copySelection('insert')}>Copy as INSERT</button></>}
+      {snapshot.hasReferences&&selection?.rows.length===1&&
+        <button disabled={blocked} onClick={()=>send('reference',{row:selection.rows[0]})}>Open referenced rows</button>}
       {busy&&<small role="status">Working…</small>}
     </div>
     {error&&<p className="error" role="alert">{error}</p>}
     {notice&&<small role="status">{notice}</small>}
-    <small id="selection-help">Click row # or cells to select (Shift / Cmd+Click for multi-row). Right-click for Copy as TSV/CSV/One-Row/SQL INSERT/UPDATE/DELETE &amp; Aggregations.</small>
-    <section ref={grid} className="table-scroll" aria-label="Table data" aria-describedby="selection-help" onKeyDown={selectKey}>
-      <table><thead><tr><th scope="col" className="row-hdr" title="Select all rows on page" onClick={selectAllRows}>#</th>{data.columns.map((c,i)=><th scope="col" key={i}><button disabled={blocked} onClick={()=>send('sort',{column:c.name})}>{c.name}{sort?.column===c.name?(sort.descending?' ↓':' ↑'):''}</button><small>{c.typeName}{c.primaryKey?' · PK':''}</small></th>)}</tr></thead>
+    <small className="summary">
+      {data.rows.length?`Rows ${data.offset+1}–${data.offset+data.rows.length}`:'0 rows'}
+      {selection&&` · ${selection.rows.length} selected`}
+      {dirty&&` · ${changes.size+deleted.size+inserts.length} pending edits`}
+    </small>
+    <section ref={grid} className="table-scroll" aria-label="Table data" aria-busy={busy} tabIndex={-1} onKeyDown={selectKey}>
+      <table><thead><tr><th scope="col" className="row-hdr" title="Select all rows on page" onClick={selectAllRows}>#</th>{data.columns.map((c,i)=><th scope="col" key={i}
+        aria-sort={sort?.column===c.name?(sort.descending?'descending':'ascending'):undefined}><button disabled={blocked} onClick={()=>send('sort',{column:c.name})}>{c.name}{sort?.column===c.name?(sort.descending?' ↓':' ↑'):''}</button><small>{c.typeName}{c.primaryKey?' · PK':''}</small></th>)}</tr></thead>
       <tbody>{data.rows.map((row,r)=>{
         const rowFullSelected=selectedRowSet.has(r)&&selection?.columns.length===allColIndices.length;
         return <tr key={r} className={deleted.has(r)?'deleted':undefined} data-row-selected={rowFullSelected||undefined}>
           <th scope="row" className="row-hdr" data-selected={selectedRowSet.has(r)||undefined}
-            onClick={e=>{if(!(e.target instanceof HTMLButtonElement))selectRow(r,e.shiftKey,e.metaKey||e.ctrlKey);}}
+            onClick={e=>{
+              if(e.target instanceof HTMLButtonElement)return;
+              grid.current?.focus({preventScroll:true});
+              selectRow(r,e.shiftKey,e.metaKey||e.ctrlKey);
+            }}
             onContextMenu={e=>onContextMenuRow(e,r)}>{data.offset+r+1}
           {writable&&rowEditable(data,row)&&<button disabled={busy} aria-label={`Toggle deletion for row ${data.offset+r+1}`} onClick={()=>setDeleted(prev=>{const next=new Set(prev);if(next.has(r))next.delete(r);else next.add(r);return next;})}>{deleted.has(r)?'Undo':'Delete'}</button>}
           {row.some((_,c)=>changes.has(`${r}:${c}`))&&<button disabled={busy} onClick={()=>undoRow(r)}>Undo row</button>}</th>

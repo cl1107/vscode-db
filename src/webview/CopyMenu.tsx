@@ -8,6 +8,8 @@ export type CopyMenuProps={
   rowCount:number;
   cellCount:number;
   stats?:AggregationStats;
+  defaultFormat?:CopyFormat;
+  actions?:{label:string;run:()=>void}[];
   onCopy:(format:CopyFormat)=>void;
   onCopyText:(text:string,label:string)=>void;
   onClose:()=>void;
@@ -16,7 +18,7 @@ export type CopyMenuProps={
 const isMac=typeof navigator!=='undefined'&&/Mac|iPhone|iPad/i.test(navigator.platform);
 const copyShortcut=isMac?'⌘C':'Ctrl+C';
 
-export function CopyMenu({x,y,rowCount,cellCount,stats,onCopy,onCopyText,onClose}:CopyMenuProps) {
+export function CopyMenu({x,y,rowCount,cellCount,stats,actions,defaultFormat,onCopy,onCopyText,onClose}:CopyMenuProps) {
   const menuRef=useRef<HTMLDivElement>(null);
   const [sub,setSub]=useState<'copyAs'|'agg'|null>(null);
   const [pos,setPos]=useState({left:x,top:y,flipSub:false});
@@ -37,31 +39,42 @@ export function CopyMenu({x,y,rowCount,cellCount,stats,onCopy,onCopyText,onClose
       if(menuRef.current&&!menuRef.current.contains(e.target as Node))onClose();
     };
     const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose();};
+    const onScroll=(event:Event)=>{
+      if(!menuRef.current?.contains(event.target as Node))onClose();
+      else setSub(null);
+    };
     window.addEventListener('mousedown',onDown,true);
     window.addEventListener('keydown',onKey,true);
-    window.addEventListener('scroll',onClose,true);
+    window.addEventListener('scroll',onScroll,true);
     window.addEventListener('blur',onClose);
     return ()=>{
       window.removeEventListener('mousedown',onDown,true);
       window.removeEventListener('keydown',onKey,true);
-      window.removeEventListener('scroll',onClose,true);
+      window.removeEventListener('scroll',onScroll,true);
       window.removeEventListener('blur',onClose);
     };
   },[onClose]);
 
+  useEffect(()=>{
+    const item=menuRef.current?.querySelector<HTMLElement>('.db-ctx-sub');
+    if(!item||!actions)return;
+    const parent=item.parentElement!.getBoundingClientRect();
+    item.style.left=Math.max(5,Math.min(window.innerWidth-item.offsetWidth-5,pos.flipSub?parent.left-item.offsetWidth:parent.right))+'px';
+    item.style.top=Math.max(5,Math.min(window.innerHeight-item.offsetHeight-5,parent.top))+'px';
+  },[actions,sub,pos]);
   const fire=(format:CopyFormat)=>{onCopy(format);onClose();};
   const fireAgg=(text:string,label:string)=>{onCopyText(text,label);onClose();};
 
   return <div
     ref={menuRef}
-    className="db-ctx-menu"
+    className={actions?"db-ctx-menu result-menu":"db-ctx-menu"}
     role="menu"
     aria-label="Copy options"
     style={{left:pos.left,top:pos.top}}
     onContextMenu={e=>e.preventDefault()}
   >
     <div className="db-ctx-header">{rowCount} row(s) · {cellCount} cell(s)</div>
-    <button type="button" role="menuitem" className="db-ctx-item" onMouseEnter={()=>setSub(null)} onClick={()=>fire('tsv')}>
+    <button type="button" role="menuitem" className="db-ctx-item" onMouseEnter={()=>setSub(null)} onClick={()=>fire(defaultFormat??'tsv')}>
       <span>Copy</span><span className="db-ctx-key">{copyShortcut}</span>
     </button>
 
@@ -93,6 +106,8 @@ export function CopyMenu({x,y,rowCount,cellCount,stats,onCopy,onCopyText,onClose
       <span>Copy Rows as CSV</span>
     </button>
 
+    {actions?.map(({label,run})=><button key={label} type="button" role="menuitem" className="db-ctx-item"
+      onMouseEnter={()=>setSub(null)} onClick={()=>{onClose();run();}}>{label}</button>)}
     {stats&&<>
       <div className="db-ctx-sep"/>
       <div className="db-ctx-sub-wrap" onMouseEnter={()=>setSub('agg')}>

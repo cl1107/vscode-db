@@ -12,7 +12,7 @@ import {openConnectionEditor} from './connections';
 import {openTable,showTableDdl} from './table';
 import {registerSqlCompletion} from './completion';
 import {SqlContexts,type SqlBinding} from './sql-context';
-import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel} from './schema-switcher';
+import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel,sqlSelection} from './schema-switcher';
 import {ConsolesTreeProvider,type ConsoleNode} from './consoles-view';
 import {isObjectDocument,openObjectDocument,schemaObjectNodes,tableObjectNodes,type ObjectNode} from './objects';
 import {ResultWorkbench} from './results';
@@ -79,7 +79,9 @@ export function activate(context:vscode.ExtensionContext) {
   bar.command='vscode-db.bindConnection';
   const schemaBar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
   schemaBar.command='vscode-db.switchSchema';
+  let hadSelection=vscode.window.activeTextEditor?.selection.isEmpty===false;
   const codeLens=new SqlHeaderCodeLensProvider({
+    selectionEnabled:()=>settings().get<boolean>('showSelectionCodeLens',true),
     isEnabled:()=>settings().get<boolean>('showEditorCodeLens',true),
     isIgnored:document=>isObjectDocument(document),
     resolve:document=>{
@@ -1346,7 +1348,7 @@ export function activate(context:vscode.ExtensionContext) {
           owner=untitledResults.get(document)??randomUUID();
           untitledResults.set(document,owner);
         }
-        workbench.show(owner,basename(document.fileName)||'SQL',formatResultSourceLabel(source,binding.schema),outcomes,maxRows,source.driver,tx?undefined:{
+        await workbench.show(owner,basename(document.fileName)||'SQL',formatResultSourceLabel(source,binding.schema),outcomes,maxRows,source.driver,tx?undefined:{
           db,source,revision:db.revision,schema:binding.schema,
           beforeWrite:()=>{
             if(activeQuery)throw new Error('Wait for the current query to finish.');
@@ -1359,6 +1361,9 @@ export function activate(context:vscode.ExtensionContext) {
             return result.grid;
           },
           onSaved:(target,count)=>log.info(source.name,`Saved ${count} row(s) in ${target.schema}.${target.table} from SQL Results.`)
+        },async()=>{
+          if(document.isUntitled&&document.isClosed)throw new Error('The untitled SQL editor has been closed.');
+          await vscode.window.showTextDocument(document.uri,{preview:false});
         });
       }
       else if(abort.signal.aborted){
@@ -1444,7 +1449,31 @@ export function activate(context:vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor(updateBar),
+    vscode.window.onDidChangeActiveTextEditor(editor=>{
+      if(editor?.document.languageId==='sql'){
+        const doc=editor.document;
+        const owner=doc.isUntitled?untitledResults.get(doc):doc.uri.toString();
+        if(owner)void workbench.follow(owner);
+      }
+      hadSelection=Boolean(editor&&!editor.selection.isEmpty);
+      updateBar();
+      codeLens.refresh();
+    }),
+    vscode.window.onDidChangeTextEditorSelection(({textEditor})=>{
+      if(textEditor.document.languageId!=='sql'||textEditor!==vscode.window.activeTextEditor)return;
+      const selected=textEditor.selections.length===1&&!textEditor.selection.isEmpty;
+      if(selected||hadSelection)codeLens.refresh();
+      hadSelection=selected;
+    }),
+    vscode.commands.registerCommand('vscode-db.selectionAction',async(action:string,expected:ReturnType<typeof sqlSelection>)=>{
+      const editor=vscode.window.activeTextEditor;
+      if(!editor||isObjectDocument(editor.document))return;
+      const current=sqlSelection(editor);
+      if(!current||!expected||current.uri!==expected.uri||current.version!==expected.version||
+        current.from!==expected.from||current.to!==expected.to)return;
+      if(action==='copy')return vscode.env.clipboard.writeText(editor.document.getText(editor.selection));
+      if(action==='query'||action==='explainPlan')return vscode.commands.executeCommand(`vscode-db.${action}`);
+    }),
     vscode.workspace.onDidCloseTextDocument(document=>{
       const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
       if(document.isUntitled)sql.forgetTemporary(document);
@@ -1457,11 +1486,11 @@ export function activate(context:vscode.ExtensionContext) {
       if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
         activeQuery?.abort();sidecar?.dispose();sidecar=undefined;schemaCache.invalidate();sourcesSynced=false;hydrateAttempted=false;refresh.fire(undefined);updateBar();codeLens.refresh();
       }
-      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')){
+      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')||event.affectsConfiguration('vscode-db.showSelectionCodeLens')){
         codeLens.refresh();
       }
     })
   );
   updateBar();
-  return {engine,provider,sql,showResults:(source:string,outcomes:Outcome[])=>workbench.show('integration-fixture','SQL Results',source,outcomes)};
+  return {engine,provider,sql,get resultsVisible(){return workbench.visible;},showResults:(source:string,outcomes:Outcome[])=>workbench.show('integration-fixture','SQL Results',source,outcomes)};
 }

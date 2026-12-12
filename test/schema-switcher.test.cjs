@@ -297,6 +297,7 @@ test('SqlHeaderCodeLensProvider renders lenses for unbound, loading, bound, disa
   let state={kind:'unbound'};
   const provider=new mod.SqlHeaderCodeLensProvider({
     isEnabled:()=>enabled,
+    selectionEnabled:()=>true,
     isIgnored:()=>ignored,
     resolve:()=>state
   });
@@ -338,6 +339,33 @@ test('SqlHeaderCodeLensProvider renders lenses for unbound, loading, bound, disa
   provider.refresh();
   assert.equal(fired,1);
   sub.dispose();
+  provider.dispose();
+});
+
+test('SQL selection actions share the first line with the header and respect independent settings',()=>{
+  const {vscode}=createVscodeHarness();
+  const {SqlHeaderCodeLensProvider}=loadWithVscode('src/schema-switcher.ts',vscode);
+  let header=true,actions=true,text='select 1';
+  const provider=new SqlHeaderCodeLensProvider({
+    isEnabled:()=>header,selectionEnabled:()=>actions,isIgnored:()=>false,resolve:()=>({kind:'unbound'})
+  });
+  const document={languageId:'sql',uri:'file:///orders.sql',version:2,getText:()=>text,offsetAt:p=>p.character};
+  const selection=new vscode.Range(0,0,0,8);
+  const editor={document,selection,selections:[selection]};
+  vscode.window.activeTextEditor=editor;
+  const commands=()=>provider.provideCodeLenses(document).map(lens=>lens.command.command);
+  const toolbar=Array(3).fill('vscode-db.selectionAction');
+  assert.deepEqual(commands(),['vscode-db.bindConnection',...toolbar]);
+  header=false;
+  assert.deepEqual(commands(),toolbar);
+  actions=false;
+  assert.deepEqual(commands(),[]);
+  actions=true;
+  text='   ';
+  assert.deepEqual(commands(),[]);
+  text='select 1';
+  editor.selections=[selection,selection];
+  assert.deepEqual(commands(),[]);
   provider.dispose();
 });
 

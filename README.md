@@ -19,8 +19,9 @@ npm run build
 
 ### v0.4 对齐 OpenIDEA 的核心数据库工作流
 
-- **SQL Console 快捷切换 Schema 与 Consoles 视图**：新增独立命令 **VS Code DB: Switch Schema**，已绑定连接的 Console 可一步弹出 Schema 模糊搜索列表（标记当前项、MySQL/ClickHouse/SQLite 默认库提示、内置缓存与一键刷新，并附带切换连接入口，不绑定默认快捷键）。支持从 SQL 编辑器顶部 **CodeLens**（`连接名 | Schema: xxx | Run`，可通过 `vscode-db.showEditorCodeLens` 开关）、编辑器右上角工具栏图标/右键菜单、左下角**两段式状态栏**（连接与 Schema 独立点击）及 **Query Consoles** 侧边栏视图直接切换；右侧 **SQL Results**、**Explain Plan** 与执行进度条同步展示当前 `连接名 · schema`，并支持冷启动自动恢复已绑定连接状态。
+- **SQL Console 快捷切换 Schema 与 Consoles 视图**：新增独立命令 **VS Code DB: Switch Schema**，已绑定连接的 Console 可一步弹出 Schema 模糊搜索列表（标记当前项、MySQL/ClickHouse/SQLite 默认库提示、内置缓存与一键刷新，并附带切换连接入口，不绑定默认快捷键）。支持从 SQL 编辑器顶部 **CodeLens**（`连接名 | Schema: xxx | Run`，可通过 `vscode-db.showEditorCodeLens` 开关）、编辑器右上角工具栏图标/右键菜单、左下角**两段式状态栏**（连接与 Schema 独立点击）及 **Query Consoles** 侧边栏视图直接切换；底部面板的 **SQL Results**、**Explain Plan** 与执行进度条同步展示当前 `连接名 · schema`，并支持冷启动自动恢复已绑定连接状态。
 - **表搜索、树过滤与网格多格式复制**：Connections 视图支持 **Search Tables**（跨 Schema 模糊检索表/视图并直达表数据或 DDL）与 **Filter Tables in Tree**；表格与结果网格内置列选择器、选区聚合统计（Count / Sum / Avg / Min / Max）及多格式复制菜单（TSV / CSV / One-Row / SQL `INSERT`・`UPDATE`・`DELETE` / JSON / Markdown）。
+- **外键记录导航**：在表格中选中一行，点击 **Open referenced rows** 打开按外键值筛选的目标表。存在多个可用外键时可选择目标，原表页保留。SQLite 支持单列外键。
 - **驱动、颜色与 SSH 隧道**：连接表单新增 **SQL Server** 和 **ClickHouse** 驱动，支持连接配色（如红色标识生产库，同步显示在树图标和状态栏）、备注，以及内置 **SSH 隧道**（支持 OpenSSH config/agent、私钥和密码，凭据存在 SecretStorage，内置 **Test SSH Tunnel** 与未知主机指纹信任确认）。支持 **Duplicate Connection** 快速复制连接配置。
 - **连接分组与 PostgreSQL 库管理**：支持在 Connections 视图新建、重命名、删除文件夹并移动连接；PostgreSQL 连接支持新建和删除数据库（预览 SQL 并弹窗确认）。
 - **Explain Plan（执行计划）**：SQL 编辑器按 `Cmd/Ctrl+Shift+E` 或标题栏图标即可查看层级执行计划树与节点属性，支持复制为文本或 JSON。
@@ -32,8 +33,12 @@ npm run build
 
 ### v0.3 结果与对象工具
 
-- **SQL Results**：每个 SQL 文档一个结果页。点 **Pin result** 保留本轮结果，重跑只替换未固定结果。多语句按语句切换。翻页、查看长值和 CSV 导出基于同一次执行的内存快照，不会重新执行 SQL。**Browse Query History** 按连接选择并重新打开 SQL，不自动执行。
-- **结果上限**：`vscode-db.captureRows` 默认捕获每条 1,000 行；`vscode-db.maxRows` 默认每页 200 行。单元格默认捕获 32,768 个 UTF-16 单位（`vscode-db.captureCellUnits`），被截断会标注。CSV 可导出一页或全部已捕获行，不等于导出上限之外的数据库结果。关闭结果页或退出扩展后不保留快照。
+- **SQL 选区操作**：选中一段 SQL，点击选区上方的 **Run Selection** 执行、**Explain** 查看第一条语句的执行计划或 **Copy** 复制原文。取消选择后操作栏隐藏。可通过 `vscode-db.showSelectionCodeLens` 单独关闭。
+- **SQL Results**：面板随 SQL 编辑器切换，也可通过左上角搜索并选择 SQL 文档。**Output** 显示该文档的执行记录，每个查询结果都有独立标签。点击 **Pin Tab** 保留当前结果，双击标签重命名，右键可关闭当前、其他或全部结果。**Browse Query History** 可按连接选择并重新打开 SQL。
+- **结果编辑**：在可写连接中执行包含完整主键的单表 `SELECT`，双击非主键单元格或按 F2 编辑。Enter 暂存，Tab 切换，Esc 取消当前编辑，Shift+Enter 打开大窗口。JSON 支持格式化和校验。点击 **Add Row** 新增行，右键删除、恢复或撤销选中行。点击 **Submit** 或按 Cmd/Ctrl+Enter 确认提交变更行，保存后自动重查。手动事务、只读连接和截断值保持只读。
+- **结果查看**：点击列名选中整列，点击箭头排序，点击漏斗按值筛选。Cmd/Ctrl+F 支持大小写、整词、正则表达式和匹配行过滤。侧栏可切换 **Record**、**Value** 和 **Aggregates**，支持移到底部。**Chart** 可选择坐标轴、聚合方式和柱状图或折线图。搜索、排序、筛选与图表使用当前页的本地数据。
+- **结果导出**：**Export Data** 可预览并复制或保存可见行、选中行或全部已捕获行。支持 CSV、TSV、JSON、SQL Inserts、SQL Updates、SQL Deletes、Where Clause、Markdown、One-Row。CSV、TSV 和 Markdown 支持列名、行号和转置。翻页与导出使用内存快照。
+- **结果上限**：`vscode-db.captureRows` 默认捕获每条 1,000 行；`vscode-db.maxRows` 默认每页 200 行。单元格默认捕获 32,768 个 UTF-16 单位（`vscode-db.captureCellUnits`），被截断会标注。CSV 可导出一页或全部已捕获行，不等于导出上限之外的数据库结果。隐藏面板会保留快照，点击结果栏的 × 可清除当前文档的全部结果。退出扩展后快照会释放。
 - **Database Objects**：在 Schema 下查看可用的过程／函数、Oracle 包和序列；在表下查看索引、约束、外键和触发器。定义或元数据以只读文档打开。
 - **表格**：组合筛选用服务器执行；支持等值、范围、字面前缀／包含与 NULL 条件。点击或按 Shift 扩大选区，复制为 TSV 或按方言生成 INSERT；生成的语句只复制，不执行。可单独撤销一个单元格或一行的暂存修改。
 
@@ -44,7 +49,7 @@ npm run build
 | --- | --- |
 | P0 连接 | 左侧 **Connections → +**。表单内可以反复点 **Test Connection**，失败会保留输入。测试使用独立后端进程，不影响已有查询或事务；可不测试直接保存。已有连接点笔形图标编辑。默认只读，可明确切为可写。 |
 | P1 对象树 | 展开连接，按 Schema → 表／视图 → 字段查看结构。 |
-| P2 SQL Console | 在某个连接或 Schema 上点击终端图标，或在 **Query Consoles** 视图管理持久 SQL 文件。编辑器顶部 CodeLens、右上角工具栏图标、两段式状态栏与 Consoles 视图均可一步快捷切换 Schema；普通 SQL 文件也可绑定。按 `Cmd/Ctrl+Enter` 执行选区或光标所在语句，在右侧看结果、错误或受影响行数。 |
+| P2 SQL Console | 在某个连接或 Schema 上点击终端图标，或在 **Query Consoles** 视图管理持久 SQL 文件。编辑器顶部 CodeLens、右上角工具栏图标、两段式状态栏与 Consoles 视图均可一步快捷切换 Schema；普通 SQL 文件也可绑定。按 `Cmd/Ctrl+Enter` 执行选区或光标所在语句，在底部面板查看结果、错误或受影响行数。 |
 | P3 表数据 | 点击表名打开表格。支持服务端分页、排序和组合筛选。 |
 | P4 SQL 编辑 | 已连接的 SQL 文件提供 Schema、表、列、别名与关键字补全。可取消长查询；在可写连接的 Console 中，用命令面板切手动提交、提交或回滚。 |
 | P5 编辑与导出 | 表格可暂存改单元格、新增和按主键删除，检查后显式保存。可查看 DDL，导出当前页或全部筛选结果为 CSV。 |

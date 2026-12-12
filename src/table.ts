@@ -3,11 +3,12 @@ import {randomBytes} from 'node:crypto';
 import {open,rename,rm,mkdtemp} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
-import type {Sidecar,Source} from './sidecar';
-import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,formatSelection,isFilterOperator,type Coord,type CellChange,type Predicate,type TableData} from './table-model';
+import {decodeTableDetails,type ForeignKey,type Sidecar,type Source} from './sidecar';
+import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,formatSelection,isFilterOperator,referencedRows,safeKeyType,type Coord,type CellChange,type Predicate,type TableData,type TableColumn} from './table-model';
 import {formatGridCopy,isCopyFormat,type CopyFormat} from './grid-copy';
 
-type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;schema:string;table:string;tableKind?:string;beforeWrite?:()=>void};
+type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;schema:string;table:string;tableKind?:string;beforeWrite?:()=>void;
+  related?:{filters:Predicate[];columns:TableColumn[]}};
 type Sort={column:string;descending:boolean};
 function rec(x:unknown):x is Record<string,unknown>{return Boolean(x&&typeof x==='object'&&!Array.isArray(x));}
 const report=(e:unknown)=>e instanceof Error?e.message:String(e);
@@ -21,12 +22,13 @@ export async function openTable(options:TableOptions){
   const {context,db,source,schema,table}=options;
   const target={id:source.id,schema,table};
   const dist=vscode.Uri.joinPath(context.extensionUri,'dist');
-  const panel=vscode.window.createWebviewPanel('vscode-db.table',table,vscode.ViewColumn.Active,{enableScripts:true,retainContextWhenHidden:true,localResourceRoots:[dist]});
+  const panel=vscode.window.createWebviewPanel('vscode-db.table',options.related?`${table} · Referenced rows`:table,vscode.ViewColumn.Active,{enableScripts:true,retainContextWhenHidden:true,localResourceRoots:[dist]});
   const web=panel.webview;
   const nonce=randomBytes(24).toString('base64');
   const resource=(name:string)=>web.asWebviewUri(vscode.Uri.joinPath(dist,name));
   let page:TableData|undefined,seq=0,pageRevision=0,disposed=false,busy=false;
-  let filter:Predicate[]=[],sort:Sort|undefined,limit=50,request:number|undefined;
+  let filter=options.related?.filters??[],sort:Sort|undefined,limit=50,request:number|undefined;
+  let foreignKeys:ForeignKey[]=[];
   const writable=!source.readOnly&&(!options.tableKind||options.tableKind==='table');
   const send=(message:unknown)=>disposed?Promise.resolve(false):web.postMessage(message);
   function sortOrder(columns:TableData['columns']){
@@ -42,19 +44,24 @@ export async function openTable(options:TableOptions){
     request=id;
     void send({kind:'loading'});
     try {
-      const columns=page?.columns??[];
+      const columns=page?.columns??options.related?.columns??[];
       const order=sortOrder(columns);
       const pageFilter=dataFilter(filter,columns,source.driver);
-      let data=decodePage(await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:order,filter:pageFilter}));
+      let raw=await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:order,filter:pageFilter});
+      let data=decodePage(raw);
       if(generation!==seq||disposed)return;
       // Discover PK order on first load before showing a pageable snapshot.
       if(!page&&!order.length&&data.columns.some(c=>c.primaryKey)){
         const keys=data.columns.filter(c=>c.primaryKey).map(c=>({column:c.name,descending:false}));
-        data=decodePage(await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:keys,filter:pageFilter}));
+        raw=await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:keys,filter:pageFilter});
+        data=decodePage(raw);
       }
       if(generation!==seq||disposed)return;
+      if(!rec(raw))throw new Error('Invalid table response.');
+      foreignKeys=decodeTableDetails(raw.details).foreignKeys;
       page=data;pageRevision=generation;
-      await send({kind:'page',data,writable,name:`${schema}.${table}`,revision:generation,limit,sort,filters:filter});
+      const hasReferences=foreignKeys.some(key=>key.schema===schema&&key.table===table&&(source.driver!=='sqlite'||key.columns.length===1));
+      await send({kind:'page',data,writable,name:`${schema}.${table}`,revision:generation,limit,sort,filters:filter,hasReferences});
       return true;
     }catch(error){if(generation===seq)void send({kind:'error',message:report(error)});}
     finally{if(request===id)request=undefined;}
@@ -117,9 +124,35 @@ export async function openTable(options:TableOptions){
         if(direction==='refresh')await load(page.offset);
         else if(direction==='next'||direction==='previous')await load(Math.max(0,page.offset+(direction==='next'?limit:-limit)));
       }else if(raw.kind==='limit'&&(raw.value===25||raw.value===50||raw.value===100)){
-        limit=raw.value; await load(0);
+        const previous=limit;
+        limit=raw.value;
+        if(!await load(0))limit=previous;
       }else if(raw.kind==='sort'&&typeof raw.column==='string'&&page.columns.some(c=>c.name===raw.column)){
-        sort={column:raw.column,descending:sort?.column===raw.column&&!sort.descending}; await load(0);
+        const previous=sort;
+        sort={column:raw.column,descending:sort?.column===raw.column&&!sort.descending};
+        if(!await load(0))sort=previous;
+      }else if(raw.kind==='reference'&&typeof raw.row==='number'&&Number.isSafeInteger(raw.row)){
+        const choices=referencedRows(target,foreignKeys,page,raw.row,source.driver);
+        if(!choices.length)throw new Error('This row has no supported non-NULL foreign key values.');
+        busy=true;
+        try{
+          const picked=choices.length===1?choices[0]:(await vscode.window.showQuickPick(choices.map(choice=>({
+            label:choice.schema?`${choice.schema}.${choice.table}`:choice.table,
+            description:choice.filters.map(filter=>`${filter.column} = ${filter.text}`).join(' · '),
+            choice,
+          })),{title:'Open referenced rows'}))?.choice;
+          if(!picked||disposed){await send({kind:'cancelled'});return;}
+          const latest=(await db.sources()).find(item=>item.id===source.id);
+          if(JSON.stringify(latest)!==JSON.stringify(source))throw new Error('This connection has changed. Reopen the table to follow its references.');
+          const details=await db.tableDetails(source.id,picked.schema,picked.table);
+          const columns=details.columns.map(column=>({name:column.name,typeName:column.dataType,primaryKey:column.primaryKey}));
+          if(picked.filters.some(filter=>!columns.some(column=>column.name===filter.column&&safeKeyType(column.typeName)))){
+            throw new Error('The referenced columns use unsupported types or are unavailable.');
+          }
+          dataFilter(picked.filters,columns,source.driver);
+          if(!disposed)await openTable({...options,schema:picked.schema,table:picked.table,tableKind:'table',related:{filters:picked.filters,columns}});
+          await send({kind:'cancelled'});
+        }finally{busy=false;}
       }else if(raw.kind==='filter'){
         if(!Array.isArray(raw.filters)||raw.filters.length>12)throw new Error('Invalid filters.');
         const candidate:Predicate[]=raw.filters.map((value:unknown)=>{

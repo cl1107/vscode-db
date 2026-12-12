@@ -1,0 +1,27 @@
+.grid-actions{position:relative;display:inline-flex}
+.grid-actions-list{
+  position:absolute;z-index:10;top:calc(100% + 4px);
+  display:grid;width:max-content;max-width:min(240px,85vw);padding:4px;
+  border:1px solid var(--vscode-menu-border,var(--vscode-panel-border));
+  background:var(--vscode-menu-background,var(--vscode-editorWidget-background));
+  box-shadow:0 4px 12px var(--vscode-widget-shadow);
+}
+.grid-actions-list button{
+  padding:5px 8px;border:1px solid transparent;background:none;
+  color:var(--vscode-menu-foreground,var(--vscode-foreground));text-align:start;
+}
+.grid-actions-list button:is(:hover,:focus-visible):not(:disabled){
+  background:var(--vscode-menu-selectionBackground,var(--vscode-list-hoverBackground));
+  color:var(--vscode-menu-selectionForeground,var(--vscode-foreground));
+}
+main{grid-template-columns:minmax(0,1fr)}
+.grid,.table-scroll{min-width:0}
+thead th.row-hdr,tbody th.row-hdr{
+  position:sticky;inset-inline-start:0;background:var(--vscode-editor-background);z-index:1;
+}
+thead th.row-hdr{
+  background:var(--vscode-editorGroupHeader-tabsBackground,var(--vscode-editor-background));
+  z-index:2;
+}
+tbody th.row-hdr[data-selected=true]{background:var(--vscode-list-activeSelectionBackground);color:var(--vscode-list-activeSelectionForeground)}
+thead th.row-hdr,tbody th.row-hdr{box-shadow:1px 0 var(--vscode-panel-border)}

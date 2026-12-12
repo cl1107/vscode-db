@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
-  "version": "0.3.0",
+  "version": "0.3.3",
   "publisher": "cl1107",
   "private": true,
   "engines": {
@@ -254,6 +254,13 @@
       }
     ],
     "viewsContainers": {
+      "panel": [
+        {
+          "id": "vscode-db-results",
+          "title": "SQL Results",
+          "icon": "media/database.svg"
+        }
+      ],
       "activitybar": [
         {
           "id": "vscode-db",
@@ -263,6 +270,13 @@
       ]
     },
     "views": {
+      "vscode-db-results": [
+        {
+          "id": "vscode-db.results",
+          "name": "SQL Results",
+          "type": "webview"
+        }
+      ],
       "vscode-db": [
         {
           "id": "vscode-db.sources",
@@ -598,6 +612,11 @@
           "maximum": 5000,
           "default": 500,
           "description": "Maximum number of SQL statements allowed in a single execution batch."
+        },
+        "vscode-db.showSelectionCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Run Selection, Explain and Copy above selected SQL."
         },
         "vscode-db.showEditorCodeLens": {
           "type": "boolean",

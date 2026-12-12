@@ -81,22 +81,34 @@ function loadResultModule(file,fake){
 function workbenchFixture(fixture){
   const panels=[],toasts=[],clipboard=[];
   const uri=(fsPath)=>({scheme:'file',fsPath,toString:()=>fsPath});
+  let provider;
   const fake={
     Uri:{file:uri,joinPath:(base,file)=>uri(join(base.fsPath,file))},
-    ViewColumn:{Beside:-2},ProgressLocation:{Notification:15},
+    ProgressLocation:{Notification:15},
     env:{clipboard:{async writeText(text){clipboard.push(text);}}},
     window:{
-      createWebviewPanel(_type,label){
-        let received,disposer;
-        const messages=[];
-        const panel={label,messages,reveal(){},dispose(){disposer?.();},onDidDispose(fn){disposer=fn;return {dispose(){}};},send:x=>received?.(x),
-          webview:{cspSource:'fake:',asWebviewUri:x=>x,onDidReceiveMessage(fn){received=fn;return {dispose(){}};},async postMessage(x){messages.push(x);return true;}}};
-        panels.push(panel);return panel;
+      registerWebviewViewProvider(id,value){
+        assert.equal(id,'vscode-db.results');
+        provider=value;
+        return {dispose(){}};
       },
       async showWarningMessage(_text,_opts,yes){return yes;},
       async showSaveDialog(){return uri(join(fixture,'test.csv'));},
       async withProgress(_opts,fn){return fn({},{isCancellationRequested:false});},
       showInformationMessage(message){toasts.push(message);}
+    },
+    commands:{
+      async executeCommand(command,options){
+        assert.equal(command,'vscode-db.results.focus');
+        assert.equal(options.preserveFocus,true);
+        let received,disposer;
+        const messages=[];
+        const panel={messages,show(preserveFocus){assert.equal(preserveFocus,true);},dispose(){disposer?.();},onDidDispose(fn){disposer=fn;return {dispose(){}};},send:x=>received?.(x),
+          webview:{cspSource:'fake:',asWebviewUri:x=>x,onDidReceiveMessage(fn){received=fn;return {dispose(){}};},async postMessage(x){messages.push(x);return true;}}};
+        panels.push(panel);
+        provider.resolveWebviewView(panel);
+        await panel.send({kind:'ready'});
+      },
     }
   };
   const {ResultWorkbench}=loadResultModule('results.ts',fake);
@@ -128,14 +140,20 @@ test('result workspace isolates documents, preserves pinned runs, and exports th
     const captured=outcome('first-A');
     captured[0].grid.cutCells=[{row:0,column:0,length:90}];
     captured[0].grid.truncated=1;
-    view.show('a','same.sql','one',captured,1,'mysql');
+    await view.show('a','same.sql','one',captured,1,'mysql');
     const first=panels[0],id=getState(first).runId;
     first.send({kind:'pin',runId:id});
     await until(()=>getState(first).runs[0].pinned);
-    view.show('b','same.sql','two',outcome('first-B'),1);
-    view.show('a','same.sql','one',outcome('new-A'),1);
-    assert.equal(panels.length,2);
-    assert.equal(getState(panels[1]).detail.rows[0][0].value,'first-B');
+    await view.show('b','same.sql','two',outcome('first-B'),1);
+    const other=getState(first).runId;
+    assert.equal(getState(first).detail.rows[0][0].value,'first-B');
+    await view.show('a','same.sql','one',outcome('new-A'),1);
+    assert.equal(panels.length,1);
+    assert.equal(getState(first).documents.length,2);
+    await first.send({kind:'document',id:other});
+    assert.equal(getState(first).detail.rows[0][0].value,'first-B');
+    await first.send({kind:'close',runId:other});
+    assert.equal(getState(first).documents.length,1);
     assert.deepEqual(getState(first).runs.map(x=>x.id).slice(1),[id]);
     first.send({kind:'run',id});
     await until(()=>getState(first).runId===id);
@@ -193,7 +211,7 @@ test('SELECT edits persist by the original composite primary key and keep stale 
       await db.connect(source);
       const outcomes=await query(sql);
       const editing={db,source,revision:db.revision,beforeWrite(){},refresh:async text=>(await query(text))[0].grid,onSaved(){}};
-      view.show('edit','edit.sql',source.name,outcomes,1,'sqlite',editing);
+      await view.show('edit','edit.sql',source.name,outcomes,1,'sqlite',editing);
       const [panel]=panels;
       const runId=getState(panel).runId;
       const send=(kind,payload={})=>panel.send({kind,runId,statement:0,...payload});
@@ -223,7 +241,7 @@ test('SELECT edits persist by the original composite primary key and keep stale 
       await until(()=>!getState(panel).detail.edit);
 
       const missingKey=await query('SELECT id, name FROM people');
-      view.show('edit','edit.sql',source.name,missingKey,2,'sqlite',editing);
+      await view.show('edit','edit.sql',source.name,missingKey,2,'sqlite',editing);
       panel.send({kind:'edit',runId:getState(panel).runId,statement:0});
       await until(()=>panel.messages.some(message=>message.kind==='error'&&/every supported primary key/.test(message.message)));
       assert.equal(getState(panel).detail.edit,undefined);
@@ -234,3 +252,130 @@ test('SELECT edits persist by the original composite primary key and keep stale 
     }
   }
 );
+
+test('SQL Results validates JSON and submits updates, deletes and inserts in one transaction',
+  {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:15_000},async()=>{
+    const fixture=await mkdtemp(join(tmpdir(),'vscode-db-result-rows-'));
+    const {view,panels,getState}=workbenchFixture(fixture);
+    const file=join(fixture,'data.sqlite');
+    const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(fixture,'state')});
+    const source={id:'json-edit',name:'Result rows',driver:'sqlite',file,readOnly:false};
+    const sql='SELECT id, payload, note FROM items ORDER BY id';
+    const query=()=>db.query({id:source.id,text:sql,from:0,to:sql.length,maxRows:10,capture:{rows:10,cellUnits:512}});
+    try{
+      execFileSync('sqlite3',[file,`
+        CREATE TABLE items (id INTEGER PRIMARY KEY, payload JSON, note TEXT DEFAULT 'new');
+        INSERT INTO items VALUES (1, '{}', 'first'), (2, '[]', 'second');
+      `]);
+      await db.saveSource(source);
+      await db.connect(source);
+      await view.show('items','items.sql',source.name,await query(),1,'sqlite',{
+        db,source,revision:db.revision,beforeWrite(){},refresh:async()=>(await query())[0].grid,onSaved(){}
+      });
+      const [panel]=panels;
+      const runId=getState(panel).runId;
+      const send=(kind,payload={})=>panel.send({kind,runId,statement:0,...payload});
+      await send('page',{size:25});
+      await send('edit');
+      const edit=getState(panel).detail.edit;
+      assert.deepEqual(edit.cells,[[false,'{}','first'],[false,'[]','second']]);
+      await send('saveEdits',{editId:edit.id,changes:[{row:0,column:1,value:'{'}],deleted:[1]});
+      assert.equal(panel.messages.at(-1).kind,'error');
+      assert.equal(getState(panel).detail.edit.id,edit.id);
+      assert.equal((await query())[0].grid.rows.length,2);
+      const changes=[
+        {row:0,column:1,value:'{"n":9007199254740993}'},{row:0,column:2,value:null},
+        {row:2,column:0,value:'3'},{row:2,column:1,value:'[true]'}
+      ];
+      await send('saveEdits',{editId:edit.id,changes,deleted:[1]});
+      assert.match(panel.messages.at(-1).message,/Invalid inserted result cell/);
+      await send('saveEdits',{editId:edit.id,changes,deleted:[1],added:[2]});
+      assert.equal(getState(panel).detail.edit,undefined,JSON.stringify(panel.messages.at(-1)));
+      assert.deepEqual((await query())[0].grid.rows,[['1','{"n":9007199254740993}',null],['3','[true]','new']]);
+      execFileSync('sqlite3',[file,'DELETE FROM items']);
+      await send('refresh');
+      assert.equal(getState(panel).detail.total,0);
+      await send('edit');
+      const empty=getState(panel).detail.edit;
+      await send('saveEdits',{editId:empty.id,added:[0],changes:[{row:0,column:1,value:'{}'}]});
+      assert.deepEqual((await query())[0].grid.rows,[['1','{}','new']]);
+    }finally{
+      view.dispose();
+      await db.stop();
+      await rm(fixture,{recursive:true,force:true});
+    }
+  }
+);
+
+test('Output tracks each execution and only pinned result tabs survive the next query',async()=>{
+  const {view,panels,getState}=workbenchFixture(tmpdir());
+  const rows=sql=>({kind:'rows',sql,grid:sample});
+  let opened=0;
+  try{
+    await view.show('client','console.sql','test',[
+      {kind:'affected',sql:'UPDATE items SET amount=1',count:3,elapsedMs:1},
+      rows('SELECT a FROM items'),rows('SELECT b FROM items'),
+      {kind:'error',sql:'SELECT missing',message:'Unknown column'}
+    ],25,'sqlite',undefined,async()=>{opened++;});
+    const panel=panels[0];
+    const state=()=>getState(panel);
+    const runId=state().runId;
+    const send=(kind,payload={})=>panel.send({kind,runId:state().runId,...payload});
+    assert.equal(state().statement,1);
+    assert.deepEqual(state().tabs.map(t=>t.statement),[1,2]);
+    assert.equal(state().output.length,4);
+    assert.ok(state().output[3].failed);
+    await send('openEditor');
+    assert.equal(opened,1);
+    await send('tab',{action:'rename',id:runId,index:2,name:'History'});
+    await send('tab',{action:'pin',id:runId,index:2});
+    await view.show('client','console.sql','test',[rows('SELECT c FROM items')]);
+    assert.equal(state().tabs.length,2);
+    assert.equal(state().tabs[1].name,'History');
+    assert.equal(state().output.length,5);
+    await send('run',{id:runId,statement:2});
+    assert.equal(state().sql,'SELECT b FROM items');
+    await send('tab',{action:'others',id:runId,index:2});
+    assert.equal(state().tabs.length,1);
+    await send('tab',{action:'close',id:runId,index:2});
+    assert.equal(state().tabs.length,0);
+    assert.equal(state().output.length,5);
+    await send('clearOutput');
+    assert.deepEqual(state().output,[]);
+  }finally{view.dispose();}
+});
+
+test('Result extractors keep display order and full values, including long text and NULL',async()=>{
+  const {view,panels,getState,clipboard}=workbenchFixture(tmpdir());
+  const long='🌐'.repeat(200);
+  const grid={...sample,rows:[[long],[null],['third']],cutCells:[],truncated:0,hasMore:false};
+  try{
+    await view.show('doc','console.sql','test',[{kind:'rows',sql:'SELECT field FROM items',grid}],100,'sqlite');
+    const panel=panels[0];
+    const send=(kind,payload)=>panel.send({kind,runId:getState(panel).runId,statement:0,...payload});
+    await send('copySelection',{format:'tsv',columns:[0],rows:[2,0]});
+    assert.equal(clipboard.at(-1),'third\n'+long);
+    await send('extract',{action:'copy',format:'json',scope:'page',rows:[2,1,0]});
+    assert.deepEqual(JSON.parse(clipboard.at(-1)),[{field:'third'},{field:null},{field:long}]);
+    await send('extract',{action:'preview',format:'where',scope:'selection',rows:[1],request:123});
+    assert.deepEqual(panel.messages.at(-1),{kind:'preview',request:123,text:'WHERE ("field" IS NULL)',count:1});
+    await send('extract',{action:'copy',format:'tsv',scope:'page',rows:[3]});
+    assert.equal(panel.messages.at(-1).kind,'error');
+    assert.equal(clipboard.length,2);
+  }finally{view.dispose();}
+});
+
+test('Result export keeps numeric digits and transposes headers, row numbers and NULL values',()=>{
+  const {extractResult}=loadResultModule('result-extract.ts');
+  const grid={
+    columns:[{name:'id',typeName:'bigint'},{name:'code',typeName:'text'}],
+    rows:[['9007199254740993','001'],['2',null]]
+  };
+  const target={dialect:'sqlite',table:'items'};
+  const layout={header:true,rowHeader:true,transpose:true};
+  const json=extractResult(grid,'json',target,layout);
+  assert.match(json,/"id": 9007199254740993/);
+  assert.match(json,/"code": "001"/);
+  assert.equal(extractResult(grid,'tsv',target,layout),'#\t1\t2\nid\t9007199254740993\t2\ncode\t001\t');
+  assert.throws(()=>extractResult({...grid,columns:[grid.columns[0],grid.columns[0]]},'json',target,layout),/distinct column aliases/);
+});

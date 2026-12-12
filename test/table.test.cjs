@@ -7,7 +7,7 @@ const {join,resolve}=require('node:path');
 const {buildSync}=require('esbuild');
 const model={exports:{}};
 new Function('module','exports',buildSync({entryPoints:[resolve(__dirname,'../src/table-model.ts')],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(model,model.exports);
-const {decodePage,buildEdits,dataFilter,filterColumns,pageCsv,pageCsvBytes,rowEdits,formatSelection}=model.exports;
+const {decodePage,buildEdits,dataFilter,filterColumns,pageCsv,pageCsvBytes,rowEdits,formatSelection,referencedRows}=model.exports;
 const {Sidecar}=require('../dist/sidecar.js');
 test('table filters are literal-only and spreadsheet formula cells are neutralized',()=>{
   const data={columns:[{name:'name',typeName:'TEXT',primaryKey:false}],rows:[['=1+2'],['safe'],[null]],hasMore:false,offset:0};
@@ -43,6 +43,16 @@ test('column filter search ranks exact, prefix, substring, and type matches',()=
   assert.deepEqual(filterColumns(cols,'timestamp').map(c=>c.name),['created_at']);
   assert.deepEqual(filterColumns(cols,'nonexistent'),[]);
 });
+test('reference filters keep foreign key order, skip NULLs and preserve MySQL integer precision',()=>{
+  const key={schema:'app',table:'entries',columns:['last','first'],refSchema:'lookup',refTable:'people',refColumns:['id','category']};
+  const data={columns:[{name:'first',typeName:'TEXT'},{name:'last',typeName:'BIGINT'}],
+    rows:[["O'Reilly",'9007199254740993'],[null,'1']]};
+  assert.deepEqual(referencedRows(key,[key],data,1,'mysql'),[]);
+  assert.deepEqual(referencedRows(key,[key],data,0,'sqlite'),[]);
+  const [target]=referencedRows(key,[key],data,0,'mysql');
+  assert.equal(dataFilter(target.filters,[{name:'category',typeName:'TEXT'},{name:'id',typeName:'BIGINT'}],'mysql'),
+    "(`id` = 9007199254740993) AND (`category` = 'O''Reilly')");
+});
 test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edit',{skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
   const folder=await mkdtemp(join(tmpdir(),'vscode-db-table-'));
   const file=join(folder,'data.sqlite');
@@ -51,12 +61,18 @@ test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edi
   const target={id:source.id,schema:'main',table:'people'};
   const get=async(offset,filter=null)=>decodePage(await db.tableCommand('db_table_page',{...target,request:db.nextRequestId(),sort:[{column:'id',descending:true}],offset,limit:1,filter}));
   try{
-    execFileSync('sqlite3',[file,"CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO people VALUES (1, 'first'), (9007199254740993, 'second');"]);
+    execFileSync('sqlite3',[file,"CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE entries (person INTEGER REFERENCES people(id)); INSERT INTO people VALUES (1, 'first'), (9007199254740993, 'second'); INSERT INTO entries VALUES (1);"]);
     await db.saveSource(source);
     await db.connect(source);
     const first=await get(0);
     assert.equal(first.hasMore,true);
     assert.deepEqual(first.rows,[['9007199254740993','second']]);
+    const entry={...target,table:'entries'};
+    const entries=decodePage(await db.tableCommand('db_table_page',{...entry,request:db.nextRequestId(),offset:0,limit:5,sort:[],filter:null}));
+    const details=await db.tableDetails(entry.id,entry.schema,entry.table);
+    const [reference]=referencedRows(entry,details.foreignKeys,entries,0,'sqlite');
+    assert.equal(reference.table,'people');
+    assert.deepEqual((await get(0,dataFilter(reference.filters,first.columns,'sqlite'))).rows,[['1','first']]);
     assert.deepEqual((await get(1)).rows,[['1','first']]);
     assert.deepEqual((await get(0,dataFilter({column:'name',op:'equals',text:'first'},first.columns,false))).rows,[['1','first']]);
     assert.deepEqual((await get(0,dataFilter([{column:'name',op:'prefix',text:'sec'},{column:'id',op:'between',text:'2',end:'9007199254740993'}],first.columns,'sqlite'))).rows,[['9007199254740993','second']]);
