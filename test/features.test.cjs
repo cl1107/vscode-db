@@ -307,3 +307,63 @@ test('official OpenIDEA sidecar: explain plan, ER completion graph, schema compa
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('workspace sidecars share sources and folders but clear history independently',{skip:!binary},async()=>{
+  const storage=await mkdtemp(join(tmpdir(),'vscode-db-workspaces-'));
+  const global=new Sidecar({binary,storage});
+  const a=new Sidecar({binary,storage,workspaceStorage:join(storage,'a')});
+  const b=new Sidecar({binary,storage,workspaceStorage:join(storage,'b')});
+  try{
+    const file=join(storage,'db.sqlite');
+    execFileSync('sqlite3',[file,'CREATE TABLE example(id INTEGER);']);
+    const id='workspace-fixture';
+    await global.saveSource({id,name:'Shared',driver:'sqlite',file,readOnly:true});
+    const folders=treeActions.moveSourceToFolder(treeActions.addFolder([],'f','Group'),id,'f');
+    await global.saveSourceFolders(folders);
+    for(const [index,db] of [a,b].entries()){
+      assert.equal((await db.sources())[0].id,id);
+      assert.deepEqual(await db.sourceFolders(),folders);
+      await db.connect((await db.sources())[0]);
+      const text='SELECT '+index;
+      await db.query({id,text,from:0,to:text.length,maxRows:10});
+      for(let i=0;i<30&&!(await db.history(id)).length;i++)await new Promise(resolve=>setTimeout(resolve,30));
+      assert.deepEqual((await db.history(id)).map(entry=>entry.text),[text]);
+    }
+    await a.removeHistory(id);
+    assert.deepEqual(await a.history(id),[]);
+    assert.equal((await b.history(id))[0].text,'SELECT 1');
+    assert.deepEqual(await global.history(id),[]);
+  }finally{
+    for(const db of [global,a,b])db.dispose();
+    await rm(storage,{recursive:true,force:true});
+  }
+});
+
+test('workspace membership, default and schemas persist independently of the view filter',async()=>{
+  const {WorkspaceConnections}=loadTs('src/workspace-connections.ts');
+  const values=new Map();
+  const storage={get:key=>values.get(key),update:async(key,value)=>values.set(key,value)};
+  const workspace=new WorkspaceConnections(storage);
+  assert.equal(workspace.scope,'all');
+  await workspace.link(['a','b']);
+  await workspace.setDefault('b');
+  await workspace.rememberSchema('b','public');
+  const folders=[{id:'f',name:'Shared',sources:['b','other']},{id:'g',name:'Other',sources:['other']}];
+  assert.deepEqual(workspace.folders(folders,new Map([['b',true]])),[{...folders[0],sources:['b']}]);
+  await workspace.setScope('all');
+  assert.deepEqual(workspace.folders(folders,new Map()),folders);
+  const restored=new WorkspaceConnections(storage);
+  assert.equal(restored.scope,'all');
+  assert.equal(restored.defaultId,'b');
+  assert.equal(restored.schema('b'),'public');
+  assert.equal(restored.has('a'),true);
+  await restored.setScope('workspace');
+  await restored.unlink(['a','b']);
+  assert.equal(restored.scope,'workspace');
+  assert.equal(restored.visible('b'),false);
+  assert.equal(restored.schema('b'),undefined);
+  assert.equal(restored.defaultId,undefined);
+  const empty=new WorkspaceConnections();
+  assert.equal(empty.enabled,false);
+  assert.equal(empty.visible('b'),true);
+});

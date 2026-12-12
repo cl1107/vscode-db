@@ -155,7 +155,7 @@ function planNode(x:unknown):PlanNode {
   return {parent:parent===null||parent===undefined?null:num(parent),operation:str(field(x,'operation')),params:str(field(x,'params')),
     properties:list(field(x,'properties'),p=>({name:str(field(p,'name')),value:str(field(p,'value'))}))};
 }
-export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; tnsAdmin?:string};
+export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; workspaceStorage?:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
 type Command = 'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
   'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
@@ -228,7 +228,7 @@ export class Sidecar {
       await access(join(tnsAdmin,'tnsnames.ora'),constants.R_OK);
     }
     const projectDir=join(storage,'project');
-    const serverHome=join(storage,'openidea-home');
+    const serverHome=join(this.options.workspaceStorage??storage,'openidea-home');
     await Promise.all([mkdir(projectDir,{recursive:true,mode:0o700}),mkdir(serverHome,{recursive:true,mode:0o700})]);
     const project=await realpath(projectDir);
     if (generation!==this.#generation) throw new Error('Sidecar startup was stopped.');

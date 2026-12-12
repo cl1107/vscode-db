@@ -21,6 +21,13 @@ exports.run=async()=>{
     await db.saveSource(source);
     const [root]=await api.provider.getChildren();
     assert.equal(api.provider.getTreeItem(root).label,'VS Code fixture');
+    const other={...source,id:'other',name:'Other workspace'};
+    await db.saveSource(other);
+    await vscode.commands.executeCommand('vscode-db.linkConnections',root);
+    await vscode.commands.executeCommand('vscode-db.setWorkspaceDefault',root);
+    assert.deepEqual((await api.provider.getChildren()).map(node=>node.source.id),[source.id]);
+    assert.match(api.provider.getTreeItem(root).description,/Default/);
+    assert.equal((await db.sources()).length,2);
     const revision=db.revision;
     assert.equal(await vscode.commands.executeCommand('vscode-db.testConnection',root),true);
     assert.equal(db.revision,revision,'Testing a connection must not reset the editing sidecar');
@@ -81,6 +88,20 @@ exports.run=async()=>{
     const deadline=Date.now()+5000;
     while(!hasResults()&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
     assert.ok(hasResults(),'Results Webview tab did not open.');
+    await vscode.commands.executeCommand('vscode-db.newConsole');
+    const created=vscode.window.activeTextEditor.document;
+    assert.equal(api.sql.get(created).sourceId,source.id);
+    assert.match(created.uri.path,/workspaceStorage.*sql-consoles/i);
+    await vscode.commands.executeCommand('vscode-db.unlinkConnections',root);
+    assert.deepEqual(await api.provider.getChildren(),[]);
+    assert.equal(api.sql.get(created),undefined);
+    assert.equal((await db.sources()).length,2);
+    const nodes=(await db.sources()).map(source=>({kind:'source',source}));
+    await vscode.commands.executeCommand('vscode-db.linkConnections',root,nodes);
+    assert.equal((await api.provider.getChildren()).length,2);
+    assert.doesNotMatch(api.provider.getTreeItem(root).description,/Default/);
+    const rebound=await api.sql.bind(created,source);
+    assert.ok(rebound.console,'Rebinding a detached console must retain independent PostgreSQL transactions');
     console.log('Extension Development Host: connection editor, bound SQL console, metadata completion, SQL result, table Webview and DDL passed.');
   }finally{
     db?.dispose();

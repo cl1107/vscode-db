@@ -50,7 +50,8 @@ function draftOf(source:Source|null):Draft{
     sshAuth:ssh?.auth??'openSsh',sshKeyFile:ssh?.keyFile??''
   };
 }
-function Connection({source}:{source:Source|null}){
+function Connection({source,workspaceName}:{source:Source|null;workspaceName?:string}){
+  const [link,setLink]=useState(Boolean(workspaceName));
   const [draft,set]=useState(()=>draftOf(source));
   const [busy,setBusy]=useState<'test'|'testTunnel'|'save'>();
   const [status,setStatus]=useState<{ok:boolean;text:string}>();
@@ -72,7 +73,7 @@ function Connection({source}:{source:Source|null}){
   },[]);
   function submit(action:'test'|'testTunnel'|'save'){
     if(busy)return;
-    setStatus(undefined);setBusy(action);vscode.postMessage({action,draft});
+    setStatus(undefined);setBusy(action);vscode.postMessage({action,draft,link});
   }
   const oracle=draft.driver==='oracle',sqlite=draft.driver==='sqlite';
   const address=!oracle||draft.oracleMode==='service';
@@ -99,6 +100,7 @@ function Connection({source}:{source:Source|null}){
           </>}
           <label>Color<select value={draft.color} onChange={e=>update('color',e.target.value as ''|Color)}>{colorOptions.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
           <label>Comment<input value={draft.comment} onChange={e=>update('comment',e.target.value)} placeholder="Optional note shown in tooltip"/></label>
+          {workspaceName&&<label className="wide checkbox"><input type="checkbox" checked={link} onChange={event=>setLink(event.target.checked)}/><span>Link to workspace · {workspaceName}</span></label>}
           <label className="wide checkbox"><input type="checkbox" checked={draft.readOnly} onChange={e=>update('readOnly',e.target.checked)}/><span>Read-only connection<small>{draft.readOnly?'Prevents writes through this connection.':'Write operations are enabled. Use an account with only the permissions you need.'}</small></span></label>
         </div>
       </fieldset>
@@ -126,4 +128,4 @@ function Connection({source}:{source:Source|null}){
   </main>;
 }
 const root=document.getElementById('root'),initial=document.getElementById('initial');
-if(root&&initial?.textContent)createRoot(root).render(<Connection source={JSON.parse(initial.textContent)}/>);
+if(root&&initial?.textContent)createRoot(root).render(<Connection {...JSON.parse(initial.textContent)}/>);

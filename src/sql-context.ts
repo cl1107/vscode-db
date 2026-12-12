@@ -16,21 +16,25 @@ export class SqlContexts implements vscode.Disposable {
   private readonly changed=new vscode.EventEmitter<void>();
   readonly onDidChange=this.changed.event;
 
+  private readonly storage:vscode.Memento;
   constructor(private readonly ext:vscode.ExtensionContext) {
-    for(const [key,value] of ext.globalState.get<[string,SqlBinding][]>('db.sqlBindings',[]))this.bindings.set(key,value);
+    this.storage=ext.storageUri?ext.workspaceState:ext.globalState;
+    for(const [key,value] of this.storage.get<[string,SqlBinding][]>('db.sqlBindings',[]))this.bindings.set(key,value);
   }
-  consolesDir(){return vscode.Uri.joinPath(this.ext.globalStorageUri,'sql-consoles');}
+  consolesDir(){return vscode.Uri.joinPath(this.ext.storageUri??this.ext.globalStorageUri,'sql-consoles');}
   get(document:vscode.TextDocument){return this.bindings.get(document.uri.toString());}
   getByUri(uri:vscode.Uri){return this.bindings.get(uri.toString());}
   forgetTemporary(document:vscode.TextDocument){if(document.isUntitled)this.bindings.delete(document.uri.toString());}
   private async save() {
     const all=[...this.bindings].filter(([key])=>!key.startsWith('untitled:')).slice(-500);
-    await this.ext.globalState.update('db.sqlBindings',all);
+    await this.storage.update('db.sqlBindings',all);
     this.changed.fire();
   }
   async bindUri(uri:vscode.Uri,source:Source,schema?:string) {
     const key=uri.toString();
-    const value:SqlBinding={sourceId:source.id,schema,console:this.bindings.get(key)?.console};
+    let console=this.bindings.get(key)?.console;
+    if(!console&&uri.scheme==='file'&&key.startsWith(this.consolesDir().toString()+'/'))console=randomUUID();
+    const value:SqlBinding={sourceId:source.id,schema,console};
     this.bindings.delete(key);
     this.bindings.set(key,value);
     await this.save();
@@ -39,8 +43,8 @@ export class SqlContexts implements vscode.Disposable {
   async bind(document:vscode.TextDocument,source:Source,schema?:string) {
     return this.bindUri(document.uri,source,schema);
   }
-  async forgetSource(id:string) {
-    for(const [key,binding] of this.bindings)if(binding.sourceId===id)this.bindings.delete(key);
+  async forgetSources(ids:readonly string[]) {
+    for(const [key,binding] of this.bindings)if(ids.includes(binding.sourceId))this.bindings.delete(key);
     await this.save();
   }
   async listConsoles():Promise<ConsoleEntry[]> {

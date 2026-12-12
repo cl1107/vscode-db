@@ -6,9 +6,10 @@ import {colors,drivers,oracleEndpoint,record,type Color,type ServerDriver,type S
 
 type Options={
   source?:Source;
+  workspaceName?:string;
   test:(source:Source,password?:string,sshSecret?:string)=>Promise<string>;
   testTunnel?:(source:Source,sshSecret?:string)=>Promise<string>;
-  save:(source:Source,password?:string,sshSecret?:string)=>Promise<void>;
+  save:(source:Source,password?:string,sshSecret?:string,link?:boolean)=>Promise<void>;
 };
 
 function sanitizeInitial(existing:Source|undefined) {
@@ -63,7 +64,7 @@ export function openConnectionEditor(context:vscode.ExtensionContext,options:Opt
         const info=await options.testTunnel(value.source,sshSecret);
         notify({action:'status',ok:true,text:info?'SSH tunnel succeeded · '+info:'SSH tunnel succeeded.'});
       }else{
-        await options.save(value.source,password,sshSecret);
+        await options.save(value.source,password,sshSecret,Boolean(options.workspaceName)&&message.link===true);
         panel.dispose();
       }
     }catch(error){
@@ -77,7 +78,7 @@ export function openConnectionEditor(context:vscode.ExtensionContext,options:Opt
   context.subscriptions.push(panel);
   const resource=(name:string)=>panel.webview.asWebviewUri(vscode.Uri.joinPath(dist,name));
   const nonce=randomBytes(24).toString('base64');
-  const initial=JSON.stringify(initialSource).replace(/</g,'\\u003c');
+  const initial=JSON.stringify({source:initialSource,workspaceName:options.workspaceName}).replace(/</g,'\\u003c');
   panel.webview.html=`<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}'">
