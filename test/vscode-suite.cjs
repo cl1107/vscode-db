@@ -34,6 +34,21 @@ exports.run=async()=>{
     const [schema]=(await api.provider.getChildren(root)).filter(x=>x.schema==='main');
     const [table]=(await api.provider.getChildren(schema)).filter(x=>x.table==='test_rows');
     assert.equal((await api.provider.getChildren(table))[0].name,'value');
+    assert.equal(api.provider.getTreeItem(table).contextValue,'vscodeDbTableReadOnly');
+    const writable={...table,source:{...source,readOnly:false}};
+    assert.equal(api.provider.getTreeItem(writable).contextValue,'vscodeDbTable');
+    assert.equal(api.provider.getTreeItem({...writable,tableKind:'view'}).contextValue,'vscodeDbTableView');
+    let refreshed;
+    const listener=api.provider.onDidChangeTreeData(node=>{refreshed=node;});
+    await vscode.commands.executeCommand('vscode-db.refreshNode',schema);
+    listener.dispose();
+    assert.equal(refreshed,schema);
+    await vscode.commands.executeCommand('vscode-db.script.select',table);
+    const script=vscode.window.activeTextEditor.document;
+    assert.match(script.getText(),/^SELECT .*value.* FROM .*test_rows.*LIMIT 200/i);
+    assert.equal(api.sql.get(script).sourceId,source.id);
+    assert.equal(api.sql.get(script).schema,'main');
+    await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     await vscode.commands.executeCommand('vscode-db.edit',root);
     const findWebview=label=>vscode.window.tabGroups.all.flatMap(g=>g.tabs).find(t=>t.label===label&&t.input instanceof vscode.TabInputWebview);
     const findSoon=async label=>{

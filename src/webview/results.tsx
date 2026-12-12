@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useMemo,useRef,useState,type KeyboardEvent,type MouseEvent as ReactMouseEvent} from 'react';
 import {createRoot} from 'react-dom/client';
 import {computeAggregation,type CopyFormat} from '../grid-copy';
-import {CopyMenu} from './CopyMenu';
+import {CopyMenu,type MenuAction,type MenuEntry} from './CopyMenu';
 import {ResultTabs,Output,type ResultTab,type OutputLine} from './ResultTabs';
 import {SearchBar,ColumnFilter,emptySearch,findCells,type FilterMap} from './ResultSearch';
 import {ResultPanel,type Panel} from './ResultPanel';
@@ -32,7 +32,7 @@ type Metadata={kind:'metadata';runId:string;statement:number;keys?:boolean[];rea
 type Cell={kind:'cell';label:string;value:string|null;cut?:number;runId:string;statement:number};
 type Inspection=Omit<Cell,'kind'>&{kind:'inspect';row:number;column:number};
 type GridSelection={rows:number[];columns:number[];anchor:{row:number;column:number};focus:{row:number;column:number}};
-type MenuState={x:number;y:number};
+type MenuState={x:number;y:number;rowHeader:boolean};
 type EditSession={id:string;cells:(string|null|false)[][];columns:{typeName:string;primaryKey:boolean;insertable:boolean}[];deletable:boolean[]};
 type Action={kind:'cell';row:number;column:number;expanded?:boolean;commit?:string|null}|{kind:'add'}|{kind:'delete';rows:number[]};
 type Active={row:number;column:number;initial?:string|null;dialog:boolean};
@@ -430,18 +430,28 @@ function Results(){
     e.preventDefault();
     const alreadyIn=selectedRowSet.has(r)&&selectedColSet.has(c);
     if(!alreadyIn)selectCell(r,c,false);
-    setMenu({x:e.clientX,y:e.clientY});
+    else if(selection)setSelection({...selection,focus:{row:r,column:c}});
+    setMenu({x:e.clientX,y:e.clientY,rowHeader:false});
   }
 
   function onContextMenuRow(e:ReactMouseEvent,r:number) {
     e.preventDefault();
     const alreadyIn=selectedRowSet.has(r)&&selection?.columns.length===allColIndices.length;
     if(!alreadyIn)selectRow(r,false,false);
-    setMenu({x:e.clientX,y:e.clientY});
+    else if(selection)setSelection({...selection,focus:{row:r,column:0}});
+    setMenu({x:e.clientX,y:e.clientY,rowHeader:true});
   }
 
   function onGridKeyDown(e:KeyboardEvent<HTMLElement>) {
     if(e.target instanceof HTMLButtonElement||!rowsDetail||!visible.length||!rowsDetail.columns.length)return;
+    if(selection&&(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10'))){
+      e.preventDefault();
+      const {row,column}=selection.focus;
+      const cell=grid.current?.querySelector(`[data-row="${row}"][data-column="${column}"]`);
+      const rect=cell?.getBoundingClientRect();
+      if(rect)setMenu({x:rect.left,y:rect.bottom,rowHeader:false});
+      return;
+    }
     if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='c'&&selection){
       e.preventDefault();
       copySelection(e.shiftKey?'insert':clipboardFormat);
@@ -512,32 +522,57 @@ function Results(){
     if(keys?.[column]!==false||matching?.reason)return false;
     return !rowsDetail.rows[focus.row][column].expand||(panel==='Value'&&fullValue?.cut===undefined&&!!fullValue);
   }
-  const contextActions:{label:string;run:()=>void}[]=[];
+  function applyFilters(next:FilterMap){
+    setSelection(undefined);
+    setMatchIndex(0);
+    setFilters(next);
+  }
+  const contextGroups:MenuEntry[][]=[];
   if(menu&&selection&&focus&&rowsDetail){
+    const {row,column}=focus;
+    const inspect:MenuAction[]=[{label:'Record View',run:()=>setPanel('Record')}];
+    if(!menu.rowHeader)inspect.push({label:'Value Editor',run:()=>setPanel('Value')});
+    inspect.push({label:'Aggregates',run:()=>setPanel('Aggregates')});
+    const browse:MenuAction[]=[];
+    if(!menu.rowHeader){
+      const cell=rowsDetail.rows[row]?.[column];
+      if(cell&&!cell.expand&&!stagedByCell.has(`${row}:${column}`)){
+        browse.push({label:'Filter by This Value',run:()=>{
+          applyFilters(new Map(filters).set(column,new Set([cell.value])));
+        }});
+      }
+      browse.push({label:'Column Filter…',run:()=>setFilter({column,x:menu.x,y:menu.y})});
+    }
+    if(filters.size)browse.push({label:'Clear All Local Filters',run:()=>applyFilters(new Map())});
+    contextGroups.push([...browse,{label:'View',items:inspect}]);
     if(rowsDetail.editable&&!busy&&(!matching?.reason||edit)){
-      if(!draft.deleted.includes(focus.row)){
-        contextActions.push({label:'Edit Cell',run:()=>perform({kind:'cell',...focus})},
-          {label:'Set NULL',run:()=>perform({kind:'cell',...focus,commit:null})});
-        if(stagedByCell.has(`${focus.row}:${focus.column}`)){
-          const label=focus.row>=pageLength?'Set DEFAULT':'Revert Cell';
-          contextActions.push({label,run:()=>stageEdit(focus.row,focus.column,undefined)});
+      const cells:MenuAction[]=[];
+      const rows:MenuAction[]=[];
+      const writable=edit?panelEditable(column):!keys?.[column];
+      if(!menu.rowHeader&&writable&&!draft.deleted.includes(row)){
+        cells.push({label:'Edit Cell',shortcut:'F2',run:()=>perform({kind:'cell',row,column})});
+        const isDefault=row>=pageLength&&!stagedByCell.has(`${row}:${column}`);
+        if(!edit?.columns[column].primaryKey&&(isDefault||valueAt(row,column)!==null)){
+          cells.push({label:'Set NULL',run:()=>perform({kind:'cell',row,column,commit:null})});
+        }
+        if(stagedByCell.has(`${row}:${column}`)){
+          const label=row>=pageLength?'Set DEFAULT':'Revert Cell';
+          cells.push({label,run:()=>stageEdit(row,column,undefined)});
         }
       }
-      if(selection.rows.some(r=>!draft.deleted.includes(r))){
-        contextActions.push({label:'Delete Rows',run:()=>perform({kind:'delete',rows:selection.rows})});
-      }
+      if(draft.added.length<10)rows.push({label:'Add Row',run:()=>perform({kind:'add'})});
       if(selection.rows.some(r=>draft.deleted.includes(r))){
-        contextActions.push({label:'Restore Rows',run:()=>updateDraft({...draft,deleted:draft.deleted.filter(i=>!selectedRowSet.has(i))})});
+        rows.push({label:'Restore Rows',run:()=>updateDraft({...draft,deleted:draft.deleted.filter(i=>!selectedRowSet.has(i))})});
       }
       if(selection.rows.some(r=>changedRows.has(r))){
-        contextActions.push({label:'Revert Selected',run:()=>revertRows(selection.rows)});
+        rows.push({label:'Revert Selected',run:()=>revertRows(selection.rows)});
       }
+      if(selection.rows.some(r=>!draft.deleted.includes(r))&&selection.rows.every(r=>!edit||r>=pageLength||edit.deletable[r])){
+        rows.push({label:selection.rows.length===1?'Delete Row':'Delete Rows',shortcut:'Shift+Del',
+          run:()=>perform({kind:'delete',rows:selection.rows})});
+      }
+      contextGroups.push(cells,rows);
     }
-    contextActions.push(
-      {label:'Local Filter',run:()=>setFilter({column:focus.column,x:menu.x,y:menu.y})},
-      {label:'Show Record View',run:()=>setPanel('Record')},
-      {label:'Open in Value Editor',run:()=>setPanel('Value')},
-      {label:'Show Aggregate View',run:()=>setPanel('Aggregates')});
   }
   const tabs=state.tabs??[];
   const output=showOutput||!tabs.some(tab=>tab.id===runId&&tab.statement===statement);
@@ -574,7 +609,7 @@ function Results(){
         invalid={matches.invalid} index={matchIndex} move={moveMatch} close={closeSearch}/>}
       {filter&&detail.columns[filter.column]&&<ColumnFilter {...filter} name={detail.columns[filter.column].name}
         values={detail.rows.map(row=>row[filter.column].value)} filters={filters}
-        change={next=>{setSelection(undefined);setMatchIndex(0);setFilters(next);}} close={()=>setFilter(undefined)}/>}
+        change={applyFilters} close={()=>setFilter(undefined)}/>}
       {matching?.reason&&!edit&&detail.editable&&<p className="notice">Read-only: {matching.reason}</p>}
       {(detail.hasMore||detail.cutCount>0)&&<p className="notice" role="status">
         {detail.hasMore?'More rows exist beyond the capture limit. Paging never reruns the SQL. ':' '}
@@ -673,7 +708,7 @@ function Results(){
               })}
             </tbody>
           </table>
-          {!visible.length&&<p className="empty-grid">{search?'No matching rows.':'No rows returned.'}</p>}
+          {!visible.length&&<p className="empty-grid">{filters.size||search.query?'No matching rows.':'No rows returned.'}</p>}
         </section>
         {panel&&<ResultPanel panel={panel} change={setPanel} columns={detail.columns} column={focus?.column}
           values={focus?allColIndices.map(c=>valueAt(focus.row,c)):[]} stats={stats} copy={copyText}
@@ -683,6 +718,11 @@ function Results(){
           apply={(column,commit)=>{if(focus)perform({kind:'cell',row:focus.row,column,commit});}}/>}
       </div>}
       {!chart&&<footer className="toolbar" aria-label="Result pages" title={`${detail.total} captured rows · ${Math.round(detail.elapsedMs)} ms`}>
+        {filters.size>0&&<>
+          <span role="status">{candidates.length} of {pageLength} on page</span>
+          <ResultButton icon="close" label="Clear All Local Filters" onClick={()=>applyFilters(new Map())}/>
+          <span className="separator"/>
+        </>}
         {detail.pages>1&&<>
           <button aria-label="First page" disabled={busy||editing||detail.index===0} onClick={()=>send('page',{direction:'first'})}>«</button>
           <button aria-label="Previous" disabled={busy||editing||detail.index===0} onClick={()=>send('page',{direction:'previous'})}>‹</button>
@@ -698,8 +738,9 @@ function Results(){
       </footer>}
       {menu&&selection&&<CopyMenu x={menu.x} y={menu.y} rowCount={selection.rows.length}
         cellCount={selection.rows.length*selection.columns.length} stats={stats} onCopy={copySelection}
-        defaultFormat={clipboardFormat} actions={contextActions}
-        onCopyText={copyText} onClose={()=>setMenu(undefined)}/>}
+        columnName={menu.rowHeader?undefined:detail.columns[selection.focus.column].name}
+        defaultFormat={clipboardFormat} groups={contextGroups}
+        onCopyText={copyText} onClose={()=>{setMenu(undefined);grid.current?.focus({preventScroll:true});}}/>}
     </>}
   </main>;
 }

@@ -230,7 +230,7 @@ function App(){
       stats={stats}
       onCopy={fmt=>copySelection(fmt)}
       onCopyText={copyText}
-      onClose={()=>setMenu(undefined)}
+      onClose={()=>{setMenu(undefined);grid.current?.focus({preventScroll:true});}}
     />}
   </main>;
 }

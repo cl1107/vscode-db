@@ -121,9 +121,6 @@ aside strong{overflow-wrap:anywhere}
 .json-string{color:var(--vscode-debugTokenExpression-string)}
 .json-number{color:var(--vscode-debugTokenExpression-number)}
 .json-literal{color:var(--vscode-debugTokenExpression-boolean)}
-.result-menu,.result-menu .db-ctx-sub{max-height:calc(100vh - 28px);overflow:auto}
-.result-menu .db-ctx-sub{position:fixed;right:auto}
-.result-menu .db-ctx-item{padding:4px 10px}
 .record{grid-template-columns:35% minmax(0,1fr) auto}
 .record small{display:block;color:var(--muted)}
 .record textarea,.value-field textarea{resize:none;border:1px solid var(--line);font:var(--vscode-editor-font-size,13px) var(--vscode-editor-font-family,monospace);background:var(--vscode-input-background,var(--surface));color:var(--vscode-input-foreground,inherit);padding:3px}

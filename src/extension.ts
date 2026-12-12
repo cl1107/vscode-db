@@ -367,7 +367,11 @@ export function activate(context:vscode.ExtensionContext) {
         }
         case 'table':{
           const item=new vscode.TreeItem(node.table,vscode.TreeItemCollapsibleState.Collapsed);
-          item.id=JSON.stringify([node.source.id,node.schema,node.table]);item.contextValue='vscodeDbTable';item.description=node.tableKind;
+          item.id=JSON.stringify([node.source.id,node.schema,node.table]);item.contextValue='vscodeDbTable';
+          if(node.source.readOnly||!['table','view'].includes(node.tableKind))item.contextValue+='ReadOnly';
+          else if(node.tableKind==='view')item.contextValue+='View';
+          if(node.tableKind!=='table')item.description=node.tableKind;
+          item.tooltip=qualifiedName(node.source.driver,node.schema,node.table);
           item.iconPath=new vscode.ThemeIcon(node.tableKind==='table'?'table':'eye');
           item.command={command:'vscode-db.openTable',title:'Open Data',arguments:[node]};
           return item;
@@ -808,6 +812,11 @@ export function activate(context:vscode.ExtensionContext) {
   });
   register('showOutput',()=>log.show(false));
   register('refresh',()=>{schemaCache.invalidate();refresh.fire(undefined);});
+  register('refreshNode',node=>{
+    if(node?.kind!=='source'&&node?.kind!=='schema'&&node?.kind!=='table')return;
+    schemaCache.invalidate(node.source.id);
+    refresh.fire(node);
+  });
   register('filterTables',async()=>{
     const value=await vscode.window.showInputBox({
       title:'VS Code DB: Filter Tables in Tree',
@@ -1044,6 +1053,21 @@ export function activate(context:vscode.ExtensionContext) {
   });
 
   // --- Object & Table Script Actions ---
+  register('copyName',async (node,selected)=>{
+    if(!node)return;
+    const nodes=selected?.some(item=>item===node)?selected:[node];
+    const names=nodes.flatMap(item=>{
+      switch(item.kind){
+        case 'source':return [item.source.name];
+        case 'schema':return [item.schema];
+        case 'table':return [item.table];
+        case 'column':return [item.name];
+        case 'catalogObject':return [item.label];
+        default:return [];
+      }
+    });
+    if(names.length)await vscode.env.clipboard.writeText(names.join(', '));
+  });
   register('copyReference',async node=>{
     if(!node)return;
     let ref='';
@@ -1056,7 +1080,36 @@ export function activate(context:vscode.ExtensionContext) {
     await vscode.env.clipboard.writeText(ref);
     void vscode.window.showInformationMessage(`VS Code DB: Copied ${ref}`);
   });
+  type ScriptAction=ScriptKind|'copyDdl'|'openDdl';
+  async function openScript(node:Extract<Node,{kind:'table'}>,action:ScriptAction){
+    const db=engine();
+    await connect(node.source,db);
+    let content:string;
+    if(action==='copyDdl'||action==='openDdl'){
+      const ddl=await db.tableCommand('db_ddl',{id:node.source.id,schema:node.schema,table:node.table});
+      if(typeof ddl!=='string'||!ddl.trim())throw new Error('DDL is unavailable for this object.');
+      if(action==='copyDdl'){
+        await vscode.env.clipboard.writeText(ddl);
+        void vscode.window.showInformationMessage('VS Code DB: Table DDL copied to clipboard.');
+        return;
+      }
+      content=ddl;
+    }else{
+      const details=await db.tableDetails(node.source.id,node.schema,node.table);
+      content=generateTableScript(action,node.source.driver,node.schema,node.table,details.columns);
+    }
+    const doc=await vscode.workspace.openTextDocument({language:'sql',content});
+    await sql.bind(doc,node.source,node.schema);
+    await vscode.window.showTextDocument(doc,{preview:false});
+    updateBar();
+  }
+  for(const action of ['select','insert','update','delete','copyDdl','openDdl'] as const){
+    register('script.'+action,node=>{
+      if(node?.kind==='table')return openScript(node,action);
+    });
+  }
   register('generateSql',async node=>{
+    node??=tree.selection[0];
     if(node?.kind!=='table')return;
     const choice=await vscode.window.showQuickPick([
       {label:'SELECT …',action:'select' as ScriptKind},
@@ -1066,28 +1119,7 @@ export function activate(context:vscode.ExtensionContext) {
       {label:'Copy DDL to Clipboard',action:'copyDdl' as const},
       {label:'Open DDL in New SQL Editor',action:'openDdl' as const}
     ],{title:`Generate SQL · ${node.schema}.${node.table}`});
-    if(!choice)return;
-    const db=engine();
-    await connect(node.source,db);
-    if(choice.action==='copyDdl'||choice.action==='openDdl'){
-      const ddl=await db.tableCommand('db_ddl',{id:node.source.id,schema:node.schema,table:node.table});
-      if(typeof ddl!=='string'||!ddl.trim())throw new Error('DDL is unavailable for this object.');
-      if(choice.action==='copyDdl'){
-        await vscode.env.clipboard.writeText(ddl);
-        void vscode.window.showInformationMessage('VS Code DB: Table DDL copied to clipboard.');
-      }else{
-        const doc=await vscode.workspace.openTextDocument({language:'sql',content:ddl});
-        await sql.bind(doc,node.source,node.schema);
-        await vscode.window.showTextDocument(doc,{preview:false});
-      }
-      return;
-    }
-    const details=await db.tableDetails(node.source.id,node.schema,node.table);
-    const script=generateTableScript(choice.action,node.source.driver,node.schema,node.table,details.columns);
-    const doc=await vscode.workspace.openTextDocument({language:'sql',content:script});
-    await sql.bind(doc,node.source,node.schema);
-    await vscode.window.showTextDocument(doc,{preview:false});
-    updateBar();
+    if(choice)await openScript(node,choice.action);
   });
   const runTableDdlAction=async(source:Source,schema:string,statement:string,actionLabel:string)=>{
     if(source.readOnly)throw new Error('This connection is read-only. Enable writes in connection settings first.');
