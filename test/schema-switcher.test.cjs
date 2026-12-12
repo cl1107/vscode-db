@@ -398,3 +398,23 @@ test('SqlContexts.bindUri updates schema while preserving console id and persist
   assert.equal(changes,2);
   contexts.dispose();
 });
+
+test('the same SQL URI has independent bindings in two workspaces and an empty window',async()=>{
+  const {vscode}=createVscodeHarness();
+  const {SqlContexts}=loadWithVscode('src/sql-context.ts',vscode);
+  function state(){
+    const values=new Map();
+    return {get:(key,fallback)=>values.get(key)??fallback,update:async(key,value)=>values.set(key,value)};
+  }
+  const globalState=state();
+  const a={globalState,storageUri:'a',workspaceState:state()};
+  const b={globalState,storageUri:'b',workspaceState:state()};
+  const uri={toString:()=>'file:///shared/report.sql'};
+  await new SqlContexts({globalState}).bindUri(uri,mysqlSource,'legacy');
+  assert.equal(new SqlContexts(a).getByUri(uri),undefined);
+  await new SqlContexts(a).bindUri(uri,mysqlSource,'first');
+  await new SqlContexts(b).bindUri(uri,mysqlSource,'second');
+  assert.equal(new SqlContexts(a).getByUri(uri).schema,'first');
+  assert.equal(new SqlContexts(b).getByUri(uri).schema,'second');
+  assert.equal(new SqlContexts({globalState}).getByUri(uri).schema,'legacy');
+});

@@ -60,3 +60,12 @@ test('saving is independent of testing and can explicitly opt into write access 
   assert.equal(saved.password,'');
   assert.equal(launched.closed,true);
 });
+
+test('linking a new connection requires a workspace and the checked option',async()=>{
+  for(const [workspaceName,link,expected] of [['Project',true,true],['Project',false,false],[undefined,true,false]]){
+    let linked;
+    const editor=harness({workspaceName,save:async(source,password,ssh,associate)=>{linked=associate;}});
+    await editor.send({action:'save',draft,link});
+    assert.equal(linked,expected);
+  }
+});

@@ -32,13 +32,39 @@
   "contributes": {
     "commands": [
       {
+        "command": "vscode-db.connectionScope",
+        "title": "VS Code DB: Choose Connection Scope\u2026",
+        "enablement": "workbenchState != empty",
+        "icon": "$(root-folder)"
+      },
+      {
+        "command": "vscode-db.linkConnections",
+        "title": "VS Code DB: Link Connections to Workspace",
+        "enablement": "workbenchState != empty"
+      },
+      {
+        "command": "vscode-db.unlinkConnections",
+        "title": "VS Code DB: Remove from Workspace",
+        "enablement": "workbenchState != empty"
+      },
+      {
+        "command": "vscode-db.setWorkspaceDefault",
+        "title": "VS Code DB: Set as Workspace Default",
+        "enablement": "workbenchState != empty"
+      },
+      {
+        "command": "vscode-db.clearWorkspaceDefault",
+        "title": "VS Code DB: Clear Workspace Default",
+        "enablement": "workbenchState != empty"
+      },
+      {
         "command": "vscode-db.add",
         "title": "VS Code DB: Add Connection",
         "icon": "$(add)"
       },
       {
         "command": "vscode-db.remove",
-        "title": "VS Code DB: Remove Connection"
+        "title": "VS Code DB: Delete Connection from All Workspaces…"
       },
       {
         "command": "vscode-db.testConnection",
@@ -290,12 +316,44 @@
     },
     "viewsWelcome": [
       {
+        "view": "vscode-db.sources",
+        "when": "workbenchState != empty",
+        "contents": "[Link Existing Connections](command:vscode-db.linkConnections)\n[Add Connection](command:vscode-db.add)"
+      },
+      {
         "view": "vscode-db.consoles",
         "contents": "No SQL consoles yet.\n[New SQL Console](command:vscode-db.newConsole)"
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "vscode-db.connectionScope",
+          "when": "workbenchState != empty"
+        },
+        {
+          "command": "vscode-db.linkConnections",
+          "when": "workbenchState != empty"
+        },
+        {
+          "command": "vscode-db.unlinkConnections",
+          "when": "false"
+        },
+        {
+          "command": "vscode-db.setWorkspaceDefault",
+          "when": "false"
+        },
+        {
+          "command": "vscode-db.clearWorkspaceDefault",
+          "when": "false"
+        }
+      ],
       "view/title": [
+        {
+          "command": "vscode-db.connectionScope",
+          "when": "view == vscode-db.sources && workbenchState != empty",
+          "group": "navigation@0a"
+        },
         {
           "command": "vscode-db.searchTables",
           "when": "view == vscode-db.sources",
@@ -343,6 +401,26 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "vscode-db.linkConnections",
+          "when": "view == vscode-db.sources && workbenchState != empty && viewItem =~ /^vscodeDbSource(Postgres)?$/",
+          "group": "workspace@0"
+        },
+        {
+          "command": "vscode-db.unlinkConnections",
+          "when": "view == vscode-db.sources && workbenchState != empty && viewItem =~ /^vscodeDbSource.*(Linked|Default)$/",
+          "group": "workspace@1"
+        },
+        {
+          "command": "vscode-db.setWorkspaceDefault",
+          "when": "view == vscode-db.sources && workbenchState != empty && viewItem =~ /^vscodeDbSource.*Linked$/",
+          "group": "workspace@2"
+        },
+        {
+          "command": "vscode-db.clearWorkspaceDefault",
+          "when": "view == vscode-db.sources && workbenchState != empty && viewItem =~ /^vscodeDbSource.*Default$/",
+          "group": "workspace@3"
+        },
         {
           "command": "vscode-db.searchTables",
           "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSource/ || view == vscode-db.sources && viewItem == vscodeDbSchema",
@@ -445,12 +523,12 @@
         },
         {
           "command": "vscode-db.createDatabase",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSourcePostgres",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSourcePostgres/",
           "group": "database@1"
         },
         {
           "command": "vscode-db.dropDatabase",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbSourcePostgres",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbSourcePostgres/",
           "group": "database@2"
         },
         {

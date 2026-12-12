@@ -63,6 +63,17 @@ PostgreSQL 的独立 SQL Console 可隔离手动事务；Oracle、MySQL、SQLite
 
 连接表单支持 Service Name、Easy Connect、TNS alias 和完整 TNS 描述符。使用 alias 时，在用户设置 `vscode-db.oracleTnsAdmin` 指定 `tnsnames.ora` 所在目录，也可用启动环境中已配置的 `TNS_ADMIN`。可以从 DataGrip 复制不含密码的 `ADDRESS_LIST` / `SERVICE_NAME` 描述符。接公司环境时请先使用测试库只读账号；不同版本及 Oracle Net 策略需单独验收。
 
+### 工作区连接
+
+打开项目后，**Connections** 默认显示全部已保存连接。点击标题栏的 **Choose Connection Scope…**，选择 **Link Connections…** 批量关联，也可以右键单个连接进行关联。新建或复制连接时，默认勾选 **Link to workspace**。关联后自动切换到当前工作区，再次打开时保留上次的视图。多根工作区共用一组关联。
+
+- 右键已关联的连接，选择 **Set as Workspace Default**。新建 SQL Console 时自动使用默认连接。未绑定的 SQL 文件首次运行时仍需选择连接，默认连接排在首位。
+- 每个工作区按连接记住最近一次手动选择的 Schema。新建 Console 和首次运行时选定连接的 SQL 文件会使用它，已有文件保留各自的绑定。
+- **Remove from Workspace** 解除当前工作区的关联和 SQL 绑定，保留 Console 文件、查询历史及全局连接。移除最后一个连接后，工作区视图保持为空。**Delete Connection from All Workspaces…** 会删除共享连接和凭据。编辑连接或分组也会影响其他工作区。
+- 切换到 **All Connections** 可以使用其他连接。两个视图共用当前工作区的 SQL 文件绑定、Console 和查询历史。清空历史仅影响当前工作区的所选连接。
+
+升级前的 SQL 绑定、Console 和查询历史保留在全局存储，可在未打开文件夹的 VS Code 窗口访问。各工作区从独立的空记录开始。
+
 ### 本地存储
 
 密码留在 VS Code SecretStorage，只在调用时发给本地 sidecar，不回传到网页表单。连接配置、SQL Console 和查询历史存在扩展的本机存储中，不进入你的项目。不要把凭据写进 SQL 和连接描述符。

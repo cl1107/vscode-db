@@ -8,6 +8,7 @@ import {
   SidecarInstallError,SidecarProvisioner,downloadSidecar,findExistingSidecar,resolvePlatformTarget,storageBinaryPath,
   type DownloadProgress,type SupportedPlatformTarget
 } from './sidecar-installer';
+import {WorkspaceConnections} from './workspace-connections';
 import {openConnectionEditor} from './connections';
 import {openTable,showTableDdl} from './table';
 import {registerSqlCompletion} from './completion';
@@ -60,6 +61,7 @@ export function activate(context:vscode.ExtensionContext) {
   let activeQuery:AbortController|undefined;
   const refresh=new vscode.EventEmitter<Node|undefined>();
   const log=new DatabaseLog('VS Code DB: Database Log');
+  const workspace=new WorkspaceConnections(context.storageUri?context.workspaceState:undefined);
   const sql=new SqlContexts(context);
   const workbench=new ResultWorkbench(context);
   const untitledResults=new WeakMap<vscode.TextDocument,string>();
@@ -225,15 +227,15 @@ export function activate(context:vscode.ExtensionContext) {
       else if(choice==='Show Log')log.show(false);
     });
   };
-  const newSidecar=(storage:string)=>{
+  const newSidecar=(storage:string,workspaceStorage?:string)=>{
     if(!vscode.workspace.isTrusted)throw new Error('VS Code DB is unavailable in Restricted Mode.');
     return new Sidecar({
       binary:()=>ensureSidecarBinary(),
-      storage,
+      storage,workspaceStorage,
       tnsAdmin:settings().get<string>('oracleTnsAdmin')?.trim()
     });
   };
-  const engine=()=>sidecar??=newSidecar(context.globalStorageUri.fsPath);
+  const engine=()=>sidecar??=newSidecar(context.globalStorageUri.fsPath,context.storageUri?.fsPath);
   const secretKey=(id:string)=>`db.password.${id}`;
   const sshSecretKey=(id:string)=>`db.ssh.${id}`;
   const password=(source:Source)=>source.driver==='sqlite'?Promise.resolve(undefined):context.secrets.get(secretKey(source.id));
@@ -266,7 +268,8 @@ export function activate(context:vscode.ExtensionContext) {
 
   const syncSources=async ()=>{
     const db=engine();
-    const values=await db.sources();
+    const sources=await db.sources();
+    const values=sources.filter(source=>workspace.visible(source.id));
     known.clear();
     for(const src of values)known.set(src.id,src);
     sourcesSynced=true;
@@ -297,7 +300,11 @@ export function activate(context:vscode.ExtensionContext) {
       codeLens.refresh();
     });
   };
+  const requireVisible=(id:string)=>{
+    if(!workspace.visible(id))throw new Error('Choose a connection in the current scope.');
+  };
   const connect=async (source:Source,db=engine())=>{
+    requireVisible(source.id);
     const pass=await password(source);
     const ssh=await sshSecret(source);
     try{
@@ -344,8 +351,11 @@ export function activate(context:vscode.ExtensionContext) {
           const item=new vscode.TreeItem(node.source.name,vscode.TreeItemCollapsibleState.Collapsed);
           item.id=node.source.id;
           item.contextValue=node.source.driver==='postgres'?'vscodeDbSourcePostgres':'vscodeDbSource';
+          if(workspace.has(node.source.id))item.contextValue+=workspace.defaultId===node.source.id?'Default':'Linked';
           const sshTag=node.source.driver!=='sqlite'&&node.source.ssh?.enabled?' · SSH':'';
           item.description=`${labels[node.source.driver]}${sshTag}${node.source.readOnly?' · read only':''}`;
+          if(node.source.id===workspace.defaultId)item.description+=' · Default';
+          else if(workspace.scope==='all'&&workspace.has(node.source.id))item.description+=' · Linked';
           if(node.source.comment)item.tooltip=node.source.comment;
           item.iconPath=new vscode.ThemeIcon('database',node.source.color?new vscode.ThemeColor(colorTheme[node.source.color]):undefined);
           return item;
@@ -391,7 +401,7 @@ export function activate(context:vscode.ExtensionContext) {
         if(!node){
           const sources=await syncSources();
           const grouped=new Set(cachedFolders.flatMap(f=>f.sources));
-          const folders=[...cachedFolders].sort((a,b)=>a.order-b.order).map(folder=>({kind:'folder' as const,folder}));
+          const folders=[...workspace.folders(cachedFolders,known)].sort((a,b)=>a.order-b.order).map(folder=>({kind:'folder' as const,folder}));
           const rootSources=sources.filter(s=>!grouped.has(s.id)).map(source=>({kind:'source' as const,source}));
           return [...folders,...rootSources];
         }
@@ -428,10 +438,15 @@ export function activate(context:vscode.ExtensionContext) {
   };
   const tree=vscode.window.createTreeView('vscode-db.sources',{treeDataProvider:provider,canSelectMany:true});
   context.subscriptions.push(tree);
+  const updateDescription=()=>{
+    const scope=workspace.scope==='workspace'?'Workspace':'All';
+    tree.description=[workspace.enabled?scope:'',tableFilter?'Filter: '+tableFilter:''].filter(Boolean).join(' · ')||undefined;
+  };
+  updateDescription();
   const setTableFilter=(next:string)=>{
     tableFilter=next.trim();
     void vscode.commands.executeCommand('setContext','vscode-db.tableFilterActive',Boolean(tableFilter));
-    tree.description=tableFilter?`Filter: ${tableFilter}`:undefined;
+    updateDescription();
     refresh.fire(undefined);
   };
   const register=(name:string,fn:(arg?:Node|ConsoleNode,selected?:readonly Node[])=>unknown)=>{
@@ -440,11 +455,19 @@ export function activate(context:vscode.ExtensionContext) {
     }));
   };
   const pickSource=async (node?:Node|ConsoleNode,title='VS Code DB: Choose connection')=>{
-    if(node&&'source' in node&&node.source)return node.source;
+    if(node&&'source' in node&&node.source){
+      requireVisible(node.source.id);
+      return node.source;
+    }
     const sources=await syncSources();
-    if(!sources.length){void vscode.window.showInformationMessage('VS Code DB: Add a connection first.');return;}
-    const ordered=[...sources].sort((a,b)=>Number(b.id===selectedId)-Number(a.id===selectedId));
-    const pick=await vscode.window.showQuickPick(ordered.map(source=>({label:source.name,description:labels[source.driver],source})),{title});
+    if(!sources.length){
+      const message=workspace.scope==='workspace'?'Link a connection to this workspace first.':'Add a connection first.';
+      void vscode.window.showInformationMessage('VS Code DB: '+message);
+      return;
+    }
+    const preferred=workspace.defaultId&&known.has(workspace.defaultId)?workspace.defaultId:selectedId;
+    const ordered=[...sources].sort((a,b)=>Number(b.id===preferred)-Number(a.id===preferred));
+    const pick=await vscode.window.showQuickPick(ordered.map(source=>({label:source.name,description:labels[source.driver]+(source.id===workspace.defaultId?' · Workspace default':''),source})),{title});
     return pick?.source;
   };
   const pickSchemaForSource=async(source:Source,title='VS Code DB: Choose schema')=>{
@@ -494,19 +517,22 @@ export function activate(context:vscode.ExtensionContext) {
       const source=(await syncSources()).find(x=>x.id===old.sourceId);
       if(source)return {source,binding:old};
     }
-    const source=await pickSource(node);
+    const source=await pickSource(node,old?'Rebind SQL File · Choose Connection':undefined);
     if(!source)return;
     let schema=node?.kind==='schema'||node?.kind==='table'?node.schema:undefined;
     if(force&&!schema){
       const choice=await pickSchemaQuickPick({
         source,
-        currentSchema:old?.sourceId===source.id?old.schema:undefined,
+        currentSchema:old?.sourceId===source.id?old.schema:workspace.schema(source.id),
         cache:schemaCache,
         fetchSchemas:()=>fetchSchemasForSource(source),
         includeSwitchConnection:false
       });
       if(!choice||choice.kind==='switchConnection')return;
       schema=choice.schema;
+      await workspace.rememberSchema(source.id,schema);
+    }else if(!schema){
+      schema=workspace.schema(source.id);
     }
     selectedId=source.id;
     const binding=await sql.bind(document,source,schema);
@@ -526,11 +552,74 @@ export function activate(context:vscode.ExtensionContext) {
   const requireNoManual=(id:string)=>{
     if([...manual.values()].some(tx=>tx.source.id===id))throw new Error('Finish the manual transaction and return to auto-commit first.');
   };
-  const connectionEditor=(source?:Source)=>openConnectionEditor(context,{
+  const checkGridWrite=(id:string)=>{
+    requireVisible(id);
+    requireNoManual(id);
+  };
+  const changeScope=async(change:()=>Promise<void>)=>{
+    if(activeQuery)throw new Error('Wait for the current query to finish.');
+    if(manual.size)throw new Error('Finish manual transactions before changing the connection scope.');
+    await change();
+    updateDescription();
+    await syncSources();
+    refresh.fire(undefined);
+  };
+  const linkConnections=async(node?:Node|ConsoleNode,selected?:readonly Node[])=>{
+    if(!workspace.enabled)return;
+    const targets=selected?.length?selected:node?[node]:[];
+    let ids=targets.flatMap(item=>item.kind==='source'?[item.source.id]:[]);
+    if(!ids.length){
+      const available=(await engine().sources()).filter(source=>!workspace.has(source.id));
+      if(!available.length){
+        void vscode.window.showInformationMessage('VS Code DB: No more saved connections to link.');
+        return;
+      }
+      const picks=await vscode.window.showQuickPick(available.map(source=>({
+        label:source.name,description:labels[source.driver],id:source.id
+      })),{canPickMany:true,title:'Link Connections to Workspace'});
+      if(!picks?.length)return;
+      ids=picks.map(item=>item.id);
+    }
+    await changeScope(()=>workspace.link(ids));
+  };
+  register('linkConnections',linkConnections);
+  register('connectionScope',async()=>{
+    if(!workspace.enabled)return;
+    const choice=await vscode.window.showQuickPick([
+      {label:'Current Workspace',description:vscode.workspace.name,scope:'workspace' as const},
+      {label:'All Connections',scope:'all' as const},
+      {label:'$(add) Link Connections…',scope:'link' as const}
+    ],{title:'Connection Scope'});
+    if(!choice)return;
+    const scope=choice.scope;
+    if(scope==='link')return linkConnections();
+    if(scope!==workspace.scope)await changeScope(()=>workspace.setScope(scope));
+  });
+  register('unlinkConnections',async(node,selected)=>{
+    const targets=selected?.length?selected:node?[node]:[];
+    const ids=targets.flatMap(item=>item.kind==='source'&&workspace.has(item.source.id)?[item.source.id]:[]);
+    if(!ids.length)return;
+    await changeScope(async()=>{
+      await workspace.unlink(ids);
+      await sql.forgetSources(ids);
+    });
+  });
+  register('setWorkspaceDefault',async node=>{
+    if(node?.kind!=='source')return;
+    await workspace.setDefault(node.source.id);
+    refresh.fire(undefined);
+  });
+  register('clearWorkspaceDefault',async()=>{
+    await workspace.setDefault(undefined);
+    refresh.fire(undefined);
+  });
+  const connectionEditor=(source?:Source,creating=!source)=>openConnectionEditor(context,{
+    workspaceName:creating&&workspace.enabled?vscode.workspace.name:undefined,
     source,
     test:testCandidate,
     testTunnel:testTunnelCandidate,
-    save:async(candidate,pass,ssh)=>{
+    save:async(candidate,pass,ssh,link)=>{
+      if(link&&manual.size)throw new Error('Finish manual transactions before linking a new connection.');
       if(activeQuery)throw new Error('Wait for the current query to finish.');
       requireNoManual(candidate.id);
       const db=engine(),key=secretKey(candidate.id),sshKey=sshSecretKey(candidate.id);
@@ -550,6 +639,10 @@ export function activate(context:vscode.ExtensionContext) {
         if(changeSsh){if(oldSsh!==undefined)await context.secrets.store(sshKey,oldSsh);else await context.secrets.delete(sshKey);}
         throw error;
       }
+      if(link){
+        await workspace.link([candidate.id]);
+        updateDescription();
+      }
       schemaCache.invalidate(candidate.id);
       await syncSources();
       selectedId=candidate.id;
@@ -565,13 +658,13 @@ export function activate(context:vscode.ExtensionContext) {
     const source=await pickSource(node,'VS Code DB: Choose connection to duplicate');
     if(!source)return;
     const clone:Source={...source,id:randomUUID(),name:`${source.name} (Copy)`};
-    connectionEditor(clone);
+    connectionEditor(clone,true);
   });
   register('remove',async node=>{
     const source=await pickSource(node); if(!source)return;
     if(activeQuery)throw new Error('Wait for the current query to finish.');
     requireNoManual(source.id);
-    const answer=await vscode.window.showWarningMessage(`Remove the saved connection “${source.name}”? No database data will be deleted.`,{modal:true},'Remove');
+    const answer=await vscode.window.showWarningMessage(`Delete “${source.name}” and its saved credentials from all workspaces? Database data will be preserved.`,{modal:true},'Remove');
     if(answer!=='Remove')return;
     const db=engine();
     await db.removeSource(source.id);
@@ -581,7 +674,8 @@ export function activate(context:vscode.ExtensionContext) {
       cachedFolders=pruneSourceFromFolders(cachedFolders,source.id);
       await db.saveSourceFolders(cachedFolders).catch(()=>{});
     }
-    await sql.forgetSource(source.id);
+    await workspace.unlink([source.id]);
+    await sql.forgetSources([source.id]);
     schemaCache.invalidate(source.id);
     known.delete(source.id);
     if(selectedId===source.id)selectedId=undefined;
@@ -779,7 +873,7 @@ export function activate(context:vscode.ExtensionContext) {
       if(!picked||handled)return;
       handled=true;
       qp.hide();
-      void openTable({context,db,source,schema:picked.schema,table:picked.table,tableKind:picked.tableKind,beforeWrite:()=>requireNoManual(source.id)}).catch(report);
+      void openTable({context,db,source,schema:picked.schema,table:picked.table,tableKind:picked.tableKind,beforeWrite:()=>checkGridWrite(source.id)}).catch(report);
     });
     qp.onDidTriggerItemButton(e=>{
       if(handled)return;
@@ -808,9 +902,11 @@ export function activate(context:vscode.ExtensionContext) {
     refresh.fire(undefined);
   });
   register('newConsole',async node=>{
-    const source=await pickSource(node);if(!source)return;
+    const preferred=!node&&workspace.defaultId?(await syncSources()).find(item=>item.id===workspace.defaultId):undefined;
+    const source=preferred??await pickSource(node);
+    if(!source)return;
     await connect(source);
-    await sql.create(source,node?.kind==='schema'||node?.kind==='table'?node.schema:undefined);
+    await sql.create(source,node?.kind==='schema'||node?.kind==='table'?node.schema:workspace.schema(source.id));
     known.set(source.id,source);updateBar();
   });
   register('openConsole',async node=>{
@@ -864,7 +960,7 @@ export function activate(context:vscode.ExtensionContext) {
     if(!consoleItem&&(!document||isObjectDocument(document)))throw new Error('Open an editable SQL editor first.');
     const targetUri=consoleItem?consoleItem.entry.uri:document!.uri;
     const old=sql.getByUri(targetUri);
-    let source=consoleItem?.source??(old?known.get(old.sourceId):undefined);
+    let source=old?known.get(old.sourceId):undefined;
     if(old&&!source){
       source=(await syncSources()).find(x=>x.id===old.sourceId);
     }
@@ -887,6 +983,7 @@ export function activate(context:vscode.ExtensionContext) {
       if(!choice||choice.kind==='switchConnection')return;
       selectedId=pickedSource.id;
       await sql.bindUri(targetUri,pickedSource,choice.schema);
+      await workspace.rememberSchema(pickedSource.id,choice.schema);
       log.info(pickedSource.name,`Bound console to ${choice.schema??'default schema'}.`);
       return;
     }
@@ -915,17 +1012,19 @@ export function activate(context:vscode.ExtensionContext) {
       if(!nextChoice||nextChoice.kind==='switchConnection')return;
       selectedId=pickedSource.id;
       await sql.bindUri(targetUri,pickedSource,nextChoice.schema);
+      await workspace.rememberSchema(pickedSource.id,nextChoice.schema);
       log.info(pickedSource.name,`Switched console to ${nextChoice.schema??'default schema'}.`);
       return;
     }
     selectedId=source.id;
     await sql.bindUri(targetUri,source,choice.schema);
+    await workspace.rememberSchema(source.id,choice.schema);
     log.info(source.name,`Switched schema to ${choice.schema??'default schema'}.`);
   });
   register('openTable',async node=>{
     if(node?.kind!=='table')return;
     const db=engine();await connect(node.source,db);
-    await openTable({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind,beforeWrite:()=>requireNoManual(node.source.id)});
+    await openTable({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind,beforeWrite:()=>checkGridWrite(node.source.id)});
   });
   register('tableDdl',async node=>{
     if(node?.kind!=='table')return;
@@ -1099,7 +1198,7 @@ export function activate(context:vscode.ExtensionContext) {
     log.info(source.name,`Opened ER Diagram for ${diagram.title} (${diagram.tables.length} tables, ${diagram.edges.length} FKs, ${diagram.inferredEdges.length} inferred).`);
     showDiagram(context,diagram,{
       onOpenTable:(s,t)=>{
-        void openTable({context,db,source,schema:s,table:t,beforeWrite:()=>requireNoManual(source.id)}).catch(report);
+        void openTable({context,db,source,schema:s,table:t,beforeWrite:()=>checkGridWrite(source.id)}).catch(report);
       },
       onPickTables:async current=>{
         const schema=diagram.schema||current[0]?.schema||await pickSchemaForSource(source,'ER Diagram: Choose schema');
@@ -1226,12 +1325,12 @@ export function activate(context:vscode.ExtensionContext) {
     });
     if(!selected)return;
     const document=await vscode.workspace.openTextDocument({language:'sql',content:selected.entry.text});
-    await sql.bind(document,source);
+    await sql.bind(document,source,workspace.schema(source.id));
     await vscode.window.showTextDocument(document,{preview:false});
   });
   register('clearHistory',async node=>{
     const source=await pickSource(node,'VS Code DB: Choose connection to clear history');if(!source)return;
-    const answer=await vscode.window.showWarningMessage(`Clear all saved query history for “${source.name}”?`,{modal:true},'Clear History');
+    const answer=await vscode.window.showWarningMessage(`Clear ${workspace.enabled?'this workspace’s':'global'} query history for “${source.name}”?`,{modal:true},'Clear History');
     if(answer!=='Clear History')return;
     await engine().removeHistory(source.id);
     log.info(source.name,'Query history cleared.');
@@ -1352,7 +1451,7 @@ export function activate(context:vscode.ExtensionContext) {
           db,source,revision:db.revision,schema:binding.schema,
           beforeWrite:()=>{
             if(activeQuery)throw new Error('Wait for the current query to finish.');
-            requireNoManual(source.id);
+            checkGridWrite(source.id);
           },
           refresh:async text=>{
             const [result]=await db.query({...queryOptions,text,from:0,to:text.length,maxStatements:1});
