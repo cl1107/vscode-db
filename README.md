@@ -66,6 +66,10 @@ VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图�
 2. 点击连接或 Schema 旁的终端图标打开 **SQL Console**，或直接点击表名浏览表数据。
 3. 在 SQL 编辑器中按 `Cmd/Ctrl+Enter` 运行选区或当前语句，在底部 **SQL Results** 面板查看结果。
 
+## AI Agent 接入（预览）
+
+在可信本地工作区，可让 CLI、项目 Skill 和 STDIO MCP 共用 VS Code 已连接的数据库及 Sidecar，不必另启 DBHub。默认关闭，按工作区和连接单独授权。可查询元数据，并为经过单独授权的连接开启独立会话 SQL 读写；每条 SQL 必须在 VS Code 确认。见 [Agent 配置与命令](docs/AGENT.md)。
+
 ## 常用快捷键
 
 | 场景 | macOS | Windows / Linux | 说明 |

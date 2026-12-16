@@ -5,6 +5,9 @@ import {isAbsolute, join} from 'node:path';
 import {Transform, type TransformCallback} from 'node:stream';
 import {createMessageConnection, StreamMessageReader, StreamMessageWriter} from 'vscode-jsonrpc/node';
 
+import {executeInAgentProject,supportsAgentSql,type AgentCommand,type AgentCredentials,type AgentSqlInput} from './agent/sidecar-sql';
+import {AgentError} from './agent/protocol';
+
 export const VERSION = '0.1.57';
 export const PROTOCOL = 4;
 export const drivers = ['oracle', 'sqlite', 'postgres', 'mysql', 'sqlServer', 'clickhouse'] as const;
@@ -129,6 +132,20 @@ function foreignKey(x:unknown):ForeignKey {
   return {schema:str(field(x,'schema')),table:str(field(x,'table')),columns:list(field(x,'columns'),str),
     refSchema:str(field(x,'refSchema')),refTable:str(field(x,'refTable')),refColumns:list(field(x,'refColumns'),str)};
 }
+function basicAgentProfile(raw:unknown,source:Source) {
+  if(!record(raw)||raw.global!==false||raw.pluginOwner||raw.pluginSourceId||raw.urlOnly||raw.url||
+    raw.externalTunnel||raw.sslCaFile||raw.sslCertFile||raw.sslKeyFile||raw.jdbcDriver||
+    (raw.properties!==undefined&&(!Array.isArray(raw.properties)||raw.properties.length!==0)))return false;
+  if(record(raw.ssh)&&raw.ssh.enabled&&(raw.ssh.config||raw.ssh.saveSecret))return false;
+  // Oracle fixes auto-commit when its connection opens. A manual GUI profile
+  // is safe to clone because the scratch profile always starts in auto mode.
+  if(raw.options!==undefined&&(!record(raw.options)||
+    (raw.options.transaction!=='auto'&&!(source.driver==='oracle'&&raw.options.transaction==='manual'))||
+    raw.options.defaultSchema||raw.options.timeZone||raw.options.startupScript||raw.options.keepAliveSecs||
+    raw.options.autoDisconnectSecs))return false;
+  try { return JSON.stringify(safeSource(raw))===JSON.stringify(source); }
+  catch {return false;}
+}
 export function decodeTableDetails(raw:unknown):TableDetails {
   return {
     comment:opt(field(raw,'comment')),
@@ -157,7 +174,7 @@ function planNode(x:unknown):PlanNode {
 }
 export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; workspaceStorage?:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
-type Command = 'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
+type Command = AgentCommand|'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
   'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
   'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|'db_history'|
   'db_remove_history'|'db_explain'|'db_databases'|'db_create_database'|'db_drop_database'|'db_table_grants'|
@@ -254,13 +271,13 @@ export class Sidecar {
     await this.#invoke('open_project',{path:project});
     await this.#invoke('project_trust_set',{path:project,trusted:true,folder:false});
   }
-  async #send(method:string,args:Args,ms:number):Promise<unknown> {
+  async #send(method:string,args:Args,ms:number,stopOnTimeout=true):Promise<unknown> {
     const client=this.#client;
     if (!client) throw new Error('OpenIDEA sidecar is not running.');
     let timer:NodeJS.Timeout|undefined;
     try {
       return await Promise.race([client.sendRequest<unknown>(method,args),new Promise<never>((_,reject)=>{
-        timer=setTimeout(()=>{reject(new Error('OpenIDEA sidecar timed out and was stopped. Retry the command.'));this.close();},ms);
+        timer=setTimeout(()=>{reject(new Error(stopOnTimeout?'OpenIDEA sidecar timed out and was stopped. Retry the command.':'OpenIDEA agent request timed out.'));if(stopOnTimeout)this.close();},ms);
       })]);
     } catch(error){throw this.#transportError??error;} finally {clearTimeout(timer);}
   }
@@ -450,6 +467,30 @@ export class Sidecar {
         await this.#invoke('db_release_result',{id,statement:sql.text,schema:schema??null,...(console?{console}:{})}).catch(()=>{});
       }
     }
+  }
+  supportsAgentSql(source:Source,write:boolean) {return this.running&&supportsAgentSql(source,write);}
+  async executeAgentSql(source:Source,input:AgentSqlInput,credentials:AgentCredentials,signal:AbortSignal,authorize:()=>Promise<void>) {
+    const unavailable=()=>new AgentError('SQL_UNAVAILABLE','This profile has no supported isolated SQL session.');
+    if(!this.supportsAgentSql(source,input.write))throw unavailable();
+    // Recheck the raw profile: fields that the GUI model cannot represent must
+    // never be silently dropped when making a separate session.
+    const generation=this.revision;
+    const pinned=()=>this.running&&this.revision===generation;
+    const check=async()=>{
+      if(!pinned())throw unavailable();
+      await authorize();
+      if(!pinned())throw unavailable();
+      const raw=await this.#send('invoke',{window:'main',cmd:'db_sources',args:{}},10_000,false)
+        .catch(()=>{throw unavailable();});
+      const matches=Array.isArray(raw)?raw.filter(item=>record(item)&&item.id===source.id):[];
+      if(!pinned()||matches.length!==1||!basicAgentProfile(matches[0],source))throw unavailable();
+    };
+    await check();
+    return executeInAgentProject((cmd,args,window,ms=10_000)=>{
+      if(!pinned())return Promise.reject(unavailable());
+      return this.#send('invoke',{window,cmd,args},ms,false);
+    },this.nextRequestId(),source,input,credentials,signal,check,
+    data=>list(data,statement),data=>list(data,outcome));
   }
   get running(){return Boolean(this.#child);}
   get revision(){return this.#generation;}

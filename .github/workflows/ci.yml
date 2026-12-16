@@ -75,4 +75,4 @@ jobs:
           npm run sidecar:install
           npm run build
           OPENIDEA_SERVER_BINARY="$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" \
-            node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs test/objects.test.cjs
+            node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs test/objects.test.cjs test/agent-sql-isolation.test.cjs
