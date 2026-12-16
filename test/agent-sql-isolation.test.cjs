@@ -64,7 +64,7 @@ test('disposable Oracle: Agent write commits only the Agent session, not the GUI
 },async()=>{
   const root=await mkdtemp(join(tmpdir(),'vscdb-agent-oracle-'));
   const source={id:'oracle-ui',name:'Disposable Oracle',driver:'oracle',host:'127.0.0.1',
-    port:Number(process.env.VSCODE_DB_FIXTURE_ORACLE_PORT),database:'FREEPDB1',user:'VSCODE_FIXTURE',ssl:'prefer',readOnly:false};
+    port:Number(process.env.VSCODE_DB_FIXTURE_ORACLE_PORT),database:'FREEPDB1',user:'VSCODE_FIXTURE',ssl:'prefer',readOnly:false,options:{transaction:'manual'}};
   const db=new Sidecar({binary,storage:join(root,'state')});
   const pass=process.env.VSCODE_DB_FIXTURE_ORACLE_PASSWORD;
   const table='VSCODE_AGENT_'+randomBytes(5).toString('hex').toUpperCase();
@@ -72,20 +72,25 @@ test('disposable Oracle: Agent write commits only the Agent session, not the GUI
   try {
     await db.saveSource(source);
     await db.connect(source,pass);
-    assert.equal(db.supportsAgentSql(source,true),true);
+    // Oracle's driver fixes auto-commit at connect time; toggling the GUI flag
+    // alone would let the setup UPDATE commit immediately on the default profile.
+    const [agentSource]=await db.sources();
+    assert.equal(db.supportsAgentSql(agentSource,true),true);
+    await db.setManual(source.id,true);
     await guiOk(db,source,`CREATE TABLE ${table} (id NUMBER PRIMARY KEY, amount NUMBER)`);
     created=true;
     await guiOk(db,source,`INSERT INTO ${table} VALUES(1,100)`);
     await guiOk(db,source,`INSERT INTO ${table} VALUES(2,200)`);
+    await db.transaction(source.id,true);
     const generation=db.revision;
     await db.setManual(source.id,true);
     await guiOk(db,source,`UPDATE ${table} SET amount=120 WHERE id=1`);
     assert.deepEqual((await guiOk(db,source,`SELECT amount FROM ${table} WHERE id=1`)).grid.rows,[['120']]);
-    assert.deepEqual((await agent(db,source,`SELECT amount FROM ${table} WHERE id=1`,pass)).grid.rows,[['100']]);
-    await agent(db,source,`UPDATE ${table} SET amount=230 WHERE id=2`,pass);
-    assert.deepEqual((await agent(db,source,`SELECT amount FROM ${table} WHERE id=2`,pass)).grid.rows,[['230']]);
+    assert.deepEqual((await agent(db,agentSource,`SELECT amount FROM ${table} WHERE id=1`,pass)).grid.rows,[['100']]);
+    await agent(db,agentSource,`UPDATE ${table} SET amount=230 WHERE id=2`,pass);
+    assert.deepEqual((await agent(db,agentSource,`SELECT amount FROM ${table} WHERE id=2`,pass)).grid.rows,[['230']]);
     await db.transaction(source.id,false);
-    assert.deepEqual((await agent(db,source,`SELECT amount FROM ${table} ORDER BY id`,pass)).grid.rows,[['100'],['230']]);
+    assert.deepEqual((await agent(db,agentSource,`SELECT amount FROM ${table} ORDER BY id`,pass)).grid.rows,[['100'],['230']]);
     assert.equal(db.revision,generation);
     assert.equal(await db.connected(source.id),true);
   }finally{

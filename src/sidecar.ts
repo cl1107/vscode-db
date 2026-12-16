@@ -137,7 +137,10 @@ function basicAgentProfile(raw:unknown,source:Source) {
     raw.externalTunnel||raw.sslCaFile||raw.sslCertFile||raw.sslKeyFile||raw.jdbcDriver||
     (raw.properties!==undefined&&(!Array.isArray(raw.properties)||raw.properties.length!==0)))return false;
   if(record(raw.ssh)&&raw.ssh.enabled&&(raw.ssh.config||raw.ssh.saveSecret))return false;
-  if(raw.options!==undefined&&(!record(raw.options)||raw.options.transaction!=='auto'||
+  // Oracle fixes auto-commit when its connection opens. A manual GUI profile
+  // is safe to clone because the scratch profile always starts in auto mode.
+  if(raw.options!==undefined&&(!record(raw.options)||
+    (raw.options.transaction!=='auto'&&!(source.driver==='oracle'&&raw.options.transaction==='manual'))||
     raw.options.defaultSchema||raw.options.timeZone||raw.options.startupScript||raw.options.keepAliveSecs||
     raw.options.autoDisconnectSecs))return false;
   try { return JSON.stringify(safeSource(raw))===JSON.stringify(source); }
