@@ -12,11 +12,12 @@ type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;sche
 type Sort={column:string;descending:boolean};
 function rec(x:unknown):x is Record<string,unknown>{return Boolean(x&&typeof x==='object'&&!Array.isArray(x));}
 const report=(e:unknown)=>e instanceof Error?e.message:String(e);
-export async function showTableDdl({db,source,schema,table}:TableOptions) {
+export async function showTableDdl({db,source,schema,table}:TableOptions, pin=false) {
   const ddl=await db.tableCommand('db_ddl',{id:source.id,schema,table});
   if(typeof ddl!=='string'||!ddl.trim())throw new Error('DDL is unavailable for this object.');
   const document=await vscode.workspace.openTextDocument({language:'sql',content:ddl});
-  await vscode.window.showTextDocument(document);
+  if(pin)await vscode.window.showTextDocument(document,{preview:false});
+  else await vscode.window.showTextDocument(document);
 }
 export async function openTable(options:TableOptions){
   const {context,db,source,schema,table}=options;

@@ -240,6 +240,11 @@
         "category": "VS Code DB"
       },
       {
+        "command": "vscode-db.copySelectedTableSelects",
+        "title": "Copy SELECT for Selected Tables",
+        "category": "VS Code DB"
+      },
+      {
         "command": "vscode-db.generateSql",
         "title": "Generate SQL Script\u2026",
         "category": "VS Code DB"
@@ -358,6 +363,11 @@
         "key": "ctrl+shift+e",
         "mac": "cmd+shift+e",
         "when": "editorTextFocus && editorLangId == sql"
+      },
+      {
+        "command": "vscode-db.openTableFromKeyboard",
+        "key": "enter",
+        "when": "focusedView == vscode-db.sources && listFocus && !listMultiSelection && vscode-db.singleTableSelected"
       }
     ],
     "viewsContainers": {
@@ -531,7 +541,7 @@
         },
         {
           "command": "vscode-db.tableDdl",
-          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable/",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable/ && !listMultiSelection",
           "group": "inline@1"
         },
         {
@@ -551,7 +561,7 @@
         },
         {
           "command": "vscode-db.newConsole",
-          "when": "view == vscode-db.sources && (viewItem =~ /^vscodeDbSource/ || viewItem == vscodeDbSchema || viewItem =~ /^vscodeDbTable/)",
+          "when": "view == vscode-db.sources && (viewItem =~ /^vscodeDbSource/ || viewItem == vscodeDbSchema || viewItem =~ /^vscodeDbTable/) && !listMultiSelection",
           "group": "navigation@3"
         },
         {
@@ -566,7 +576,7 @@
         },
         {
           "command": "vscode-db.refreshNode",
-          "when": "view == vscode-db.sources && (viewItem =~ /^vscodeDbSource/ || viewItem == vscodeDbSchema || viewItem =~ /^vscodeDbTable/)",
+          "when": "view == vscode-db.sources && (viewItem =~ /^vscodeDbSource/ || viewItem == vscodeDbSchema || viewItem =~ /^vscodeDbTable/) && !listMultiSelection",
           "group": "navigation@6"
         },
         {
@@ -616,17 +626,17 @@
         },
         {
           "command": "vscode-db.renameTable",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable && !listMultiSelection",
           "group": "5_modify@1"
         },
         {
           "command": "vscode-db.truncateTable",
-          "when": "view == vscode-db.sources && viewItem == vscodeDbTable",
+          "when": "view == vscode-db.sources && viewItem == vscodeDbTable && !listMultiSelection",
           "group": "9_delete@1"
         },
         {
           "command": "vscode-db.dropTable",
-          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable(View)?$/",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable(View)?$/ && !listMultiSelection",
           "group": "9_delete@2"
         },
         {
@@ -646,7 +656,7 @@
         },
         {
           "submenu": "vscode-db.scripts",
-          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable/",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable/ && !listMultiSelection",
           "group": "2_copy@3"
         },
         {
@@ -703,6 +713,11 @@
           "command": "vscode-db.deleteConsole",
           "when": "view == vscode-db.consoles && viewItem == vscodeDbConsoleItem",
           "group": "modify@2"
+        },
+        {
+          "command": "vscode-db.copySelectedTableSelects",
+          "when": "view == vscode-db.sources && viewItem =~ /^vscodeDbTable/ && listMultiSelection",
+          "group": "2_copy@4"
         }
       ],
       "editor/title": [
@@ -777,7 +792,8 @@
         },
         {
           "command": "vscode-db.showDiagramSelectTables",
-          "group": "diagram@1"
+          "group": "diagram@1",
+          "when": "!listMultiSelection"
         }
       ],
       "vscode-db.workspace": [
