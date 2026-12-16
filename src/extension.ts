@@ -8,6 +8,8 @@ import {
   SidecarInstallError,SidecarProvisioner,downloadSidecar,findExistingSidecar,resolvePlatformTarget,storageBinaryPath,
   type DownloadProgress,type SupportedPlatformTarget
 } from './sidecar-installer';
+import {registerAgent} from './agent/host';
+import {installAgentCli,refreshInstalledAgentCli} from './agent/install-cli';
 import {WorkspaceConnections} from './workspace-connections';
 import {openConnectionEditor} from './connections';
 import {openTable,showTableDdl} from './table';
@@ -568,6 +570,19 @@ export function activate(context:vscode.ExtensionContext) {
     await syncSources();
     refresh.fire(undefined);
   };
+  const agent=registerAgent(context,{
+    workspace,
+    sidecar:()=>sidecar,
+    loadProfiles:()=>engine().sources(),
+    busy:id=>Boolean(activeQuery)||[...manual.values()].some(tx=>tx.source.id===id),
+    active:()=>{
+      const document=vscode.window.activeTextEditor?.document;
+      if(document?.languageId==='sql'&&!isObjectDocument(document))return sql.get(document);
+    }
+  });
+  register('manageAgentConnections',agent.manage);
+  register('installAgentCli',()=>installAgentCli(context));
+  void refreshInstalledAgentCli(context).catch(()=>{});
   const linkConnections=async(node?:Node|ConsoleNode,selected?:readonly Node[])=>{
     if(!workspace.enabled)return;
     const targets=selected?.length?selected:node?[node]:[];
@@ -604,6 +619,7 @@ export function activate(context:vscode.ExtensionContext) {
     const ids=targets.flatMap(item=>item.kind==='source'&&workspace.has(item.source.id)?[item.source.id]:[]);
     if(!ids.length)return;
     await changeScope(async()=>{
+      await agent.revoke(ids);
       await workspace.unlink(ids);
       await sql.forgetSources(ids);
     });
@@ -626,6 +642,7 @@ export function activate(context:vscode.ExtensionContext) {
       if(link&&manual.size)throw new Error('Finish manual transactions before linking a new connection.');
       if(activeQuery)throw new Error('Wait for the current query to finish.');
       requireNoManual(candidate.id);
+      await agent.revoke([candidate.id]);
       const db=engine(),key=secretKey(candidate.id),sshKey=sshSecretKey(candidate.id);
       const oldPass=await context.secrets.get(key),oldSsh=await context.secrets.get(sshKey);
       const changePass=candidate.driver==='sqlite'||pass!==undefined;
@@ -671,6 +688,7 @@ export function activate(context:vscode.ExtensionContext) {
     const answer=await vscode.window.showWarningMessage(`Delete “${source.name}” and its saved credentials from all workspaces? Database data will be preserved.`,{modal:true},'Remove');
     if(answer!=='Remove')return;
     const db=engine();
+    await agent.revoke([source.id]);
     await db.removeSource(source.id);
     await context.secrets.delete(secretKey(source.id));
     await context.secrets.delete(sshSecretKey(source.id));
