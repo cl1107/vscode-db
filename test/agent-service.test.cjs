@@ -19,7 +19,7 @@ async function fixture(approve=true){
     workspaceFolders:[folder],isTrusted:true,getConfiguration:()=>({inspect:()=>settings}),
     onDidChangeWorkspaceFolders:on('folders'),onDidChangeConfiguration:on('config'),onDidGrantWorkspaceTrust:on('trust')
   };
-  const window={showQuickPick:async items=>items,showInformationMessage(){}};
+  const window={showQuickPick:async items=>items,showInformationMessage(){},showWarningMessage:async()=>undefined};
   const context={storageUri:{},subscriptions:[],workspaceState:{
     get:(k,fallback)=>saved.get(k)??fallback,update:async(k,v)=>{saved.set(k,v);}
   }};
@@ -46,10 +46,19 @@ async function fixture(approve=true){
       columns:[{name:'id',dataType:'int',nullable:false,primaryKey:true,default:'private-default',comment:'private-comment'}],
       indexes:[],foreignKeys:[]};}
   };
+  const sqlMock={
+    supports:()=>true,
+    execute:async(source,input,signal,authorize)=>{
+      await authorize();
+      calls.push(['execute',source.id,input,signal.aborted]);
+      return {kind:'affected',count:1,elapsedMs:4};
+    }
+  };
   const options={
     workspace:{has:id=>linked.has(id),defaultId:'global',schema:()=>undefined},
     active:()=>({sourceId:'db',schema:'main',console:'private-console'}),
-    loadProfiles:async()=>sources,sidecar:()=>db,busy:()=>false
+    loadProfiles:async()=>sources,sidecar:()=>db,busy:()=>false,
+    sql:{supports:(...args)=>sqlMock.supports(...args),execute:(...args)=>sqlMock.execute(...args)}
   };
   const config=async value=>{
     settings.globalValue=value;events.config({affectsConfiguration:k=>k==='vscode-db.agent.enabled'});
@@ -59,7 +68,7 @@ async function fixture(approve=true){
   if(approve){await config(true);await agent.manage();}
   const abort=new AbortController();
   const run=(method,params={},binding=key)=>handler(method,params,abort.signal,binding);
-  return {workspace,env,window,source,linked,db,agent,calls,run,config,events,abort,options,saved,settings,
+  return {key,sqlMock,workspace,env,window,source,sources,linked,db,agent,calls,run,config,events,abort,options,saved,settings,
     get handler(){return handler;},get disposed(){return disposed;}};
 }
 const connection='db',schema='main',table='Sales';
@@ -113,7 +122,7 @@ test('only linked, approved, read-only sources and a minimal editor binding leav
 
 test('no SQL, arbitrary RPCs, extra arguments, missing inputs or invalid limits reach the engine',async()=>{
   const f=await fixture();
-  for(const method of ['query','explain','db_execute','connect','__proto__','constructor']){
+  for(const method of ['explain','db_execute','connect','__proto__','constructor']){
     await assert.rejects(f.run(method,{connection,sql:'SELECT 1'}),{code:'METHOD_NOT_FOUND'});
   }
   for(const params of [{},{connection,text:'SELECT 1'},{connection,schema:'x'.repeat(257)},{connection,schema:'x\n'},
@@ -171,4 +180,126 @@ test('cancellation, revocation or engine restart in flight stops further metadat
     await assert.rejects(f.run('describe',{connection,schema,table}),{code});
     assert.ok(!f.calls.includes('tables'));
   }
+});
+const writable={connection:'write',sql:'UPDATE report SET active = true',mode:'write'};
+const readQuery={connection:'db',sql:'SELECT\n  active\nFROM report'};
+
+test('SQL permission is separate from catalog access and write requires a distinct writable profile grant',async()=>{
+  const f=await fixture();
+  await assert.rejects(f.run('query',readQuery),{code:'NOT_ALLOWED'});
+  await assert.rejects(f.run('query',writable),{code:'NOT_ALLOWED'});
+  await f.agent.manageSql();
+  assert.equal((await f.run('status')).metadataOnly,false);
+  const list=(await f.run('connections')).connections;
+  assert.equal(list.find(s=>s.id==='db').sqlRead,true);
+  assert.equal(list.find(s=>s.id==='db').sqlWrite,undefined);
+  assert.equal(list.find(s=>s.id==='write').sqlWrite,true);
+  assert.doesNotMatch(JSON.stringify(list),/private-/);
+  assert.doesNotMatch(JSON.stringify([...f.saved.values()]),/private-/);
+  const prompts=[];
+  f.window.showWarningMessage=async(...args)=>{prompts.push(args);return args[2];};
+  await assert.rejects(f.run('query',{...writable,connection:'db'}),{code:'NOT_ALLOWED'});
+  await assert.rejects(f.run('query',{...writable,connection:'write:other'}),{code:'NOT_ALLOWED'});
+  await f.run('query',readQuery);
+  assert.equal(prompts[0][2],'Run read-only');
+  assert.equal(prompts[0][1].modal,true);
+  assert.ok(prompts[0][1].detail.endsWith(readQuery.sql));
+  assert.match(prompts[0][1].detail,/Connection ID: db/);
+  await f.run('query',writable);
+  assert.equal(prompts[1][2],'Run with write access');
+  assert.ok(prompts[1][1].detail.endsWith(writable.sql));
+  assert.match(prompts[1][1].detail,/Connection ID: write/);
+  assert.deepEqual(f.calls.filter(Array.isArray),[
+    ['execute','db',{sql:readQuery.sql,limit:50,write:false},false],
+    ['execute','write',{sql:writable.sql,limit:50,write:true},false]
+  ]);
+});
+
+test('SQL never trusts request-side approval, schema, malformed syntax controls, or limits',async()=>{
+  const f=await fixture();
+  await f.agent.manageSql();
+  f.window.showWarningMessage=()=>assert.fail('no approval should show on invalid parameters');
+  for(const invalid of [
+    {...writable,yes:true},{...writable,schema:'main'},{...writable,mode:'auto'},
+    {...writable,sql:'x'.repeat(4097)},{...writable,sql:'  '},{...writable,sql:'SELECT\r1'},
+    {...writable,sql:'SELECT \u202e1'},{...writable,sql:'SELECT \ud800'},
+    {...writable,limit:101},{...writable,limit:'10'}
+  ]){
+    await assert.rejects(f.run('query',invalid),{code:'INVALID_PARAMS'});
+  }
+  assert.deepEqual(f.calls,[]);
+});
+
+test('SQL approval is required each time and a lost or unresolved modal cannot authorize a request',async()=>{
+  const f=await fixture();
+  await f.agent.manageSql();
+  const cancel=new AbortController();
+  let signalEntered,signalFinish;
+  const entered=new Promise(resolve=>{signalEntered=resolve;});
+  const finish=new Promise(resolve=>{signalFinish=resolve;});
+  f.window.showWarningMessage=async(...args)=>{
+    signalEntered();
+    await finish;
+    return args[2];
+  };
+  const result=f.handler('query',writable,cancel.signal,f.key);
+  await entered;
+  await assert.rejects(f.run('query',writable),{code:'BUSY'});
+  cancel.abort();
+  signalFinish();
+  await assert.rejects(result,{code:'CANCELLED'});
+  f.window.showWarningMessage=async()=>undefined;
+  await assert.rejects(f.run('query',writable),{code:'APPROVAL_DENIED'});
+  assert.ok(!f.calls.some(Array.isArray));
+});
+
+
+test('SQL rechecks approval and exact saved target before connection/dispatch',async()=>{
+  for(const change of [
+    f=>f.agent.revoke(['write']),
+    f=>f.sources.find(s=>s.id==='write').host='new.example',
+    f=>f.linked.delete('write'),
+    f=>f.workspace.isTrusted=false,
+    f=>f.db.revision++
+  ]){
+    const f=await fixture();
+    await f.agent.manageSql();
+    f.window.showWarningMessage=async(...args)=>{await change(f);return args[2];};
+    await assert.rejects(f.run('query',writable));
+    assert.ok(!f.calls.some(Array.isArray));
+  }
+  const f=await fixture();
+  await f.agent.manageSql();
+  f.sqlMock.execute=async(_s,_q,_a,authorize)=>{
+    await f.agent.revoke(['write']);
+    await authorize();
+    assert.fail('revoked grant must not reach execution');
+  };
+  await f.config(true);
+  f.window.showWarningMessage=async(...args)=>args[2];
+  await assert.rejects(f.run('query',writable),{code:'NOT_ALLOWED'});
+});
+
+test('SQL fails closed when a mode is unsupported and sanitizes uncertain writes',async()=>{
+  const f=await fixture();
+  await f.agent.manageSql();
+  f.sqlMock.supports=(_s,write)=>write;
+  f.sqlMock.execute=async()=>{throw new Error('private-credential');};
+  f.window.showWarningMessage=async(...args)=>args[2];
+  await f.config(true);
+  await assert.rejects(f.run('query',readQuery),{code:'SQL_UNAVAILABLE'});
+  await assert.rejects(f.run('query',writable),error=>error.code==='OUTCOME_UNKNOWN'&&!error.message.includes('private-'));
+});
+
+test('oversized results and permission loss after dispatch do not leak rows or imply a safe write retry',async()=>{
+  const f=await fixture();
+  await f.agent.manageSql();
+  f.window.showWarningMessage=async(...args)=>args[2];
+  f.sqlMock.execute=async()=>({kind:'rows',grid:{rows:[['x'.repeat(260*1024)]]}});
+  await assert.rejects(f.run('query',writable),{code:'RESULT_TOO_LARGE',message:/statement executed; do not retry/});
+  f.sqlMock.execute=async()=>{
+    await f.agent.revoke(['write']);
+    return {kind:'rows',grid:{rows:[['private-results']]}};
+  };
+  await assert.rejects(f.run('query',writable),e=>e.code==='OUTCOME_UNKNOWN'&&!e.message.includes('private-results'));
 });

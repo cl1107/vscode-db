@@ -29,9 +29,10 @@ test('packaged CLI and MCP go through the same policy and socket', {
   const root=await mkdtemp(join(tmpdir(),'vscdb-preview-'));
   const binary=resolve('dist/vscode-db.js');
   const allowed={id:'dev',name:'Dev fixture',readOnly:true,driver:'sqlite',file:'/dummy/private/path'};
+  const writable={...allowed,id:'writer',name:'Writable fixture',readOnly:false};
   const db={
     running:true, revision:1,
-    sources:async()=>[allowed,{...allowed,id:'prod',name:'Prod fixture'}],
+    sources:async()=>[allowed,{...allowed,id:'prod',name:'Prod fixture'},writable],
     connected:async()=>true,
     schemas:async()=>['main'],
     tables:async()=>[{name:'fixture',kind:'table'}],
@@ -40,22 +41,44 @@ test('packaged CLI and MCP go through the same policy and socket', {
   let gateway, mcp;
   try {
     if(!await canListen(t))return;
-    const grant=grantFor(await workspaceKey(root),allowed);
+    const key=await workspaceKey(root);
+    const grant=grantFor(key,allowed);
+    let approved=0,executed=0;
+    const statement='UPDATE fixture SET value=130';
     gateway=await startGateway(root,agentService(root,{
       root:()=>root, workspace:{has:()=>true,defaultId:'dev',schema:()=>undefined},
       grants:()=>[grant],sidecar:()=>db,busy:()=>false,active:()=>undefined,
+      sql:{grants:()=>[{...grantFor(key,writable),mode:'write'}],supports:(source,write)=>source.id==='writer'&&write,
+        confirm:async(source,input)=>{assert.equal(source.id,'writer');assert.equal(input.sql,statement);approved++;return true;},
+        execute:async(source,input,signal,authorize)=>{
+          assert.equal(source.id,'writer');assert.equal(input.sql,statement);assert.equal(signal.aborted,false);
+          await authorize();executed++;return {kind:'affected',count:1,elapsedMs:1};
+        }},
+
     }));
     const cli=(...args)=>exec(process.execPath,[binary,...args,'--workspace',root],{timeout:9_000});
     const list=JSON.parse((await cli('connections')).stdout);
-    assert.deepEqual(list.connections,[{id:'dev',name:'Dev fixture',driver:'sqlite',readOnly:true}]);
+    assert.deepEqual(list.connections,[{id:'dev',name:'Dev fixture',driver:'sqlite',readOnly:true},
+      {id:'writer',name:'Writable fixture',driver:'sqlite',readOnly:false,sqlWrite:true}]);
     assert.match((await cli('describe','--connection','dev','--schema','main','--table','fixture')).stdout,/"name":"value"/);
     await assert.rejects(cli('schemas','--connection','prod'), e=>JSON.parse(e.stderr).error.code==='NOT_ALLOWED');
-    await assert.rejects(cli('query','SELECT 1'));
+    await assert.rejects(cli('query','--connection','dev','--sql','SELECT 1','--write'),
+      e=>JSON.parse(e.stderr).error.code==='NOT_ALLOWED');
     mcp=new Client({name:'vscode-db-integration',version:'1.0.0'});
     await mcp.connect(new StdioClientTransport({command:process.execPath,args:[binary,'mcp','--workspace',root]}));
     const tools=await mcp.listTools();
     assert.ok(tools.tools.some(tool=>tool.name==='db_tables'));
-    assert.ok(!tools.tools.some(tool=>/query|execute|explain/.test(tool.name)));
+    assert.ok(tools.tools.some(tool=>tool.name==='db_query'&&tool.annotations.readOnlyHint===false));
+    assert.ok(!tools.tools.some(tool=>/explain/.test(tool.name)));
+    const denied=await mcp.callTool({name:'db_query',arguments:{connection:'dev',sql:'SELECT 1',mode:'write'}});
+    assert.equal(denied.isError,true);
+    assert.equal(JSON.parse(denied.content[0].text).error.code,'NOT_ALLOWED');
+    const cliWrite=JSON.parse((await cli('query','--connection','writer','--sql',statement,'--write')).stdout);
+    assert.equal(cliWrite.count,1);
+    const mcpWrite=await mcp.callTool({name:'db_query',arguments:{connection:'writer',sql:statement,mode:'write'}});
+    assert.equal(JSON.parse(mcpWrite.content[0].text).count,1);
+    assert.equal(approved,2);
+    assert.equal(executed,2);
     const result=await mcp.callTool({name:'db_tables',arguments:{connection:'dev',schema:'main'}});
     assert.deepEqual(JSON.parse(result.content[0].text).tables,[{name:'fixture',kind:'table'}]);
   }finally{

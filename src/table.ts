@@ -12,11 +12,12 @@ type TableOptions={context:vscode.ExtensionContext;db:Sidecar;source:Source;sche
 type Sort={column:string;descending:boolean};
 function rec(x:unknown):x is Record<string,unknown>{return Boolean(x&&typeof x==='object'&&!Array.isArray(x));}
 const report=(e:unknown)=>e instanceof Error?e.message:String(e);
-export async function showTableDdl({db,source,schema,table}:TableOptions) {
+export async function showTableDdl({db,source,schema,table}:TableOptions, pin=false) {
   const ddl=await db.tableCommand('db_ddl',{id:source.id,schema,table});
   if(typeof ddl!=='string'||!ddl.trim())throw new Error('DDL is unavailable for this object.');
   const document=await vscode.workspace.openTextDocument({language:'sql',content:ddl});
-  await vscode.window.showTextDocument(document);
+  if(pin)await vscode.window.showTextDocument(document,{preview:false});
+  else await vscode.window.showTextDocument(document);
 }
 export async function openTable(options:TableOptions){
   const {context,db,source,schema,table}=options;
@@ -127,9 +128,9 @@ export async function openTable(options:TableOptions){
         const previous=limit;
         limit=raw.value;
         if(!await load(0))limit=previous;
-      }else if(raw.kind==='sort'&&typeof raw.column==='string'&&page.columns.some(c=>c.name===raw.column)){
+      }else if(raw.kind==='sort'&&(raw.column===null||typeof raw.column==='string'&&page.columns.some(c=>c.name===raw.column))){
         const previous=sort;
-        sort={column:raw.column,descending:sort?.column===raw.column&&!sort.descending};
+        sort=raw.column===null?undefined:{column:raw.column,descending:sort?.column===raw.column&&!sort.descending};
         if(!await load(0))sort=previous;
       }else if(raw.kind==='reference'&&typeof raw.row==='number'&&Number.isSafeInteger(raw.row)){
         const choices=referencedRows(target,foreignKeys,page,raw.row,source.driver);
@@ -196,7 +197,8 @@ export async function openTable(options:TableOptions){
         const snapshot=page;
         const file=await vscode.window.showSaveDialog({title:'Export current table page',filters:{CSV:['csv']},defaultUri:vscode.Uri.file(join(homedir(),table.replace(/[^\p{L}\p{N}_ .-]/gu,'_')+'.csv'))});
         if(file)await vscode.workspace.fs.writeFile(file,Buffer.from(pageCsv(snapshot),'utf8'));
-      }else if(raw.kind==='save'&&writable&&Array.isArray(raw.changes)&&raw.changes.length<=1000){
+      }else if(raw.kind==='save'&&writable&&Array.isArray(raw.changes)){
+        if(raw.changes.length>1000)throw new Error('Too many cell changes.');
         const changes:CellChange[]=raw.changes.map((change:unknown)=>{
           if(!rec(change)||typeof change.row!=='number'||!Number.isSafeInteger(change.row)||typeof change.column!=='number'||!Number.isSafeInteger(change.column)||(change.value!==null&&typeof change.value!=='string'))throw new Error('Invalid table edits.');
           return {row:change.row,column:change.column,value:change.value};
@@ -247,5 +249,5 @@ export async function openTable(options:TableOptions){
     disposed=true;seq++;receiver.dispose();
     if(request!==undefined)void db.tableCommand('cancel_request',{id:request}).catch(()=>{});
   });
-  web.html=`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${web.cspSource}; script-src 'nonce-${nonce}'"><link rel="stylesheet" href="${resource('table.css')}"></head><body><div id="root"></div><script nonce="${nonce}" src="${resource('table.js')}" defer></script></body></html>`;
+  web.html=`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${web.cspSource}; script-src 'nonce-${nonce}'"><link rel="stylesheet" href="${resource('results.css')}"></head><body><div id="root" data-table></div><script nonce="${nonce}" src="${resource('results.js')}" defer></script></body></html>`;
 }

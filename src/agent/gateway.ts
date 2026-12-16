@@ -2,7 +2,7 @@ import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {chmodSync, unlinkSync, writeFileSync} from 'node:fs';
 import {createServer, type Socket} from 'node:net';
 import {join} from 'node:path';
-import {AgentError, frame, isObject, readFrame, requestLimit, responseLimit, runtimeDirectory, timeoutMs, workspaceKey} from './protocol';
+import {AgentError, frame, isObject, readFrame, requestLimit, responseLimit, runtimeDirectory, timeoutMs, queryTimeoutMs, outcomeUnknown, workspaceKey} from './protocol';
 
 type Handler=(method:string,params:Record<string,unknown>,signal:AbortSignal,workspaceKey:string)=>Promise<unknown>;
 
@@ -20,7 +20,7 @@ export async function startGateway(workspace:string,handle:Handler) {
   const clients=new Map<Socket,AbortController>();
   let active=0, disposed=false, published=false;
 
-  async function serve(socket:Socket,signal:AbortSignal) {
+  async function serve(socket:Socket,signal:AbortSignal,setDeadline:(sql:boolean,write:boolean)=>void) {
     const request=await readFrame(socket,requestLimit);
     const {v,key:requestedKey,token:secret,method,params}=request;
     if(v!==1||requestedKey!==key||typeof secret!=='string'||!/^[a-f0-9]{64}$/.test(secret)||
@@ -30,6 +30,7 @@ export async function startGateway(workspace:string,handle:Handler) {
       throw new AgentError('PROTOCOL','Invalid agent request.');
     if(signal.aborted||disposed)return;
     if(active>=4)throw new AgentError('BUSY','Too many active agent requests.');
+    setDeadline(method==='query',method==='query'&&params.mode==='write');
     active++;
     try {
       const result=await handle(method,params,signal,key);
@@ -41,12 +42,17 @@ export async function startGateway(workspace:string,handle:Handler) {
     if(!published||disposed)return socket.destroy();
     const controller=new AbortController();
     clients.set(socket,controller);
-    const timer=setTimeout(()=>{
-      controller.abort();
-      if(socket.writableEnded)return socket.destroy();
-      socket.end(failure(new AgentError('TIMEOUT','Agent request timed out.')));
-      socket.destroySoon();
-    },timeoutMs);
+    let timer:NodeJS.Timeout|undefined;
+    const setDeadline=(sql:boolean,write:boolean)=>{
+      clearTimeout(timer);
+      timer=setTimeout(()=>{
+        controller.abort();
+        if(socket.writableEnded)return socket.destroy();
+        socket.end(failure(write?outcomeUnknown():new AgentError('TIMEOUT','Agent request timed out.')));
+        socket.destroySoon();
+      },sql?queryTimeoutMs:timeoutMs);
+    };
+    setDeadline(false,false);
     socket.on('error',()=>socket.destroy());
     socket.once('end',()=>controller.abort());
     socket.once('close',()=>{
@@ -54,7 +60,7 @@ export async function startGateway(workspace:string,handle:Handler) {
       controller.abort();
       clients.delete(socket);
     });
-    void serve(socket,controller.signal).catch(error=>{
+    void serve(socket,controller.signal,setDeadline).catch(error=>{
       if(!controller.signal.aborted)socket.end(failure(error));
     });
   });

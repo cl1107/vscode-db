@@ -11,6 +11,9 @@ export class AgentError extends Error {
 export const requestLimit=64*1024;
 export const responseLimit=1024*1024;
 export const timeoutMs=30_000;
+export const queryTimeoutMs=120_000;
+export const outcomeUnknown=()=>new AgentError('OUTCOME_UNKNOWN',
+  'The write may have already executed. Verify the database state before doing anything else; do not retry automatically.');
 
 const unavailable=()=>new AgentError('UNAVAILABLE','Open this workspace in VS Code and enable agent access on the same host.');
 const unsafe=()=>new AgentError('UNSAFE_ENDPOINT','Refusing an unsafe VS Code DB agent endpoint.');
@@ -137,19 +140,25 @@ export async function callGateway(workspace:string,method:string,params:Record<s
   if(signal?.aborted)throw cancelled();
   const socket=createConnection(path);
   socket.on('error',()=>socket.destroy());
-  let timedOut=false;
-  const timer=setTimeout(()=>{timedOut=true;socket.destroy();},timeoutMs+1000);
+  const potentialWrite=method==='query'&&params.mode==='write';
+  let timedOut=false, connected=false, validResponse=false;
+  socket.once('connect',()=>{connected=true;});
+  const timer=setTimeout(()=>{timedOut=true;socket.destroy();},
+    (method==='query'?queryTimeoutMs:timeoutMs)+1000);
   const abort=()=>{socket.destroy();};
   signal?.addEventListener('abort',abort,{once:true});
   try {
     socket.write(message);
     const response=await readFrame(socket,responseLimit);
-    if(response.ok===true&&Object.hasOwn(response,'result'))return response.result;
-    if(response.ok===false&&typeof response.code==='string'&&typeof response.message==='string')
+    if(response.ok===true&&Object.hasOwn(response,'result')){validResponse=true;return response.result;}
+    if(response.ok===false&&typeof response.code==='string'&&typeof response.message==='string'){
+      validResponse=true;
       throw new AgentError(response.code,response.message);
+    }
     throw invalid();
   } catch(error) {
-    if(signal?.aborted)throw cancelled();
+    if(potentialWrite&&connected&&!validResponse)throw outcomeUnknown();
+    if(signal?.aborted&&!validResponse)throw cancelled();
     if(timedOut)throw new AgentError('TIMEOUT','Agent request timed out.');
     if(error instanceof AgentError)throw error;
     throw unavailable();

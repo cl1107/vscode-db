@@ -9,10 +9,12 @@ import {
   type DownloadProgress,type SupportedPlatformTarget
 } from './sidecar-installer';
 import {registerAgent} from './agent/host';
+import {AgentError} from './agent/protocol';
 import {installAgentCli,refreshInstalledAgentCli} from './agent/install-cli';
 import {WorkspaceConnections} from './workspace-connections';
 import {openConnectionEditor} from './connections';
 import {openTable,showTableDdl} from './table';
+import {TableActivation,tableKey,tableSelection} from './tree-table-interaction';
 import {registerSqlCompletion} from './completion';
 import {SqlContexts,type SqlBinding} from './sql-context';
 import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel,sqlSelection} from './schema-switcher';
@@ -375,7 +377,7 @@ export function activate(context:vscode.ExtensionContext) {
           if(node.tableKind!=='table')item.description=node.tableKind;
           item.tooltip=qualifiedName(node.source.driver,node.schema,node.table);
           item.iconPath=new vscode.ThemeIcon(node.tableKind==='table'?'table':'eye');
-          item.command={command:'vscode-db.openTable',title:'Open Data',arguments:[node]};
+          item.command={command:'vscode-db.activateTable',title:'Open Data on Double Click',arguments:[node]};
           return item;
         }
         case 'schemaObjects':
@@ -443,7 +445,18 @@ export function activate(context:vscode.ExtensionContext) {
     }
   };
   const tree=vscode.window.createTreeView('vscode-db.sources',{treeDataProvider:provider,canSelectMany:true});
-  context.subscriptions.push(tree);
+  const tableActivation=new TableActivation();
+  context.subscriptions.push(tree,
+    tree.onDidChangeSelection(({selection})=>{
+      const table=selection.length===1&&selection[0].kind==='table'?selection[0]:undefined;
+      tableActivation.selectionChanged(table?tableKey(table):undefined);
+      void vscode.commands.executeCommand('setContext','vscode-db.singleTableSelected',Boolean(table));
+    }),
+    tree.onDidChangeVisibility(({visible})=>{if(!visible)tableActivation.reset();}),
+    vscode.workspace.onDidChangeConfiguration(event=>{
+      if(event.affectsConfiguration('workbench.list.openMode'))tableActivation.reset();
+    }),
+  );
   const updateDescription=()=>{
     const scope=workspace.scope==='workspace'?'Workspace':'All';
     tree.description=[workspace.enabled?scope:'',tableFilter?'Filter: '+tableFilter:''].filter(Boolean).join(' · ')||undefined;
@@ -575,12 +588,26 @@ export function activate(context:vscode.ExtensionContext) {
     sidecar:()=>sidecar,
     loadProfiles:()=>engine().sources(),
     busy:id=>Boolean(activeQuery)||[...manual.values()].some(tx=>tx.source.id===id),
+    sql:{
+      supports:(source,write)=>sidecar?.supportsAgentSql(source,write)===true,
+      execute:async(source,input,signal,authorize)=>{
+        const db=sidecar;
+        if(!db?.running)throw new AgentError('SQL_UNAVAILABLE','Start VS Code DB before running Agent SQL.');
+        await authorize();
+        const [pass,ssh]=await Promise.all([password(source),sshSecret(source)]).catch(()=>{
+          throw new AgentError('SQL_UNAVAILABLE','Could not load the saved database credentials in VS Code.');
+        });
+        await authorize();
+        return db.executeAgentSql(source,input,{password:pass,sshSecret:ssh},signal,authorize);
+      }
+    },
     active:()=>{
       const document=vscode.window.activeTextEditor?.document;
       if(document?.languageId==='sql'&&!isObjectDocument(document))return sql.get(document);
     }
   });
   register('manageAgentConnections',agent.manage);
+  register('manageAgentSqlConnections',agent.manageSql);
   register('installAgentCli',()=>installAgentCli(context));
   void refreshInstalledAgentCli(context).catch(()=>{});
   const linkConnections=async(node?:Node|ConsoleNode,selected?:readonly Node[])=>{
@@ -1048,15 +1075,35 @@ export function activate(context:vscode.ExtensionContext) {
     await workspace.rememberSchema(source.id,choice.schema);
     log.info(source.name,`Switched schema to ${choice.schema??'default schema'}.`);
   });
-  register('openTable',async node=>{
-    if(node?.kind!=='table')return;
+  type TableNode=Extract<Node,{kind:'table'}>;
+  const openTableNode=async(node:TableNode)=>{
     const db=engine();await connect(node.source,db);
     await openTable({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind,beforeWrite:()=>checkGridWrite(node.source.id)});
+  };
+  const boundedTables=async(nodes:readonly TableNode[],action:(node:TableNode)=>Promise<void>)=>{
+    if(nodes.length>12)throw new Error('Select up to 12 tables or views to avoid opening too many tabs at once.');
+    tableActivation.reset();
+    for(const node of nodes)await action(node);
+  };
+  register('activateTable',async node=>{
+    if(node?.kind!=='table'||tree.selection.length!==1||tree.selection[0].kind!=='table'||
+      tableKey(tree.selection[0])!==tableKey(node))return;
+    const mode=vscode.workspace.getConfiguration('workbench.list').get<'singleClick'|'doubleClick'>('openMode','singleClick');
+    if(tableActivation.accept(tableKey(node),mode))await openTableNode(node);
   });
-  register('tableDdl',async node=>{
-    if(node?.kind!=='table')return;
-    const db=engine();await connect(node.source,db);
-    await showTableDdl({context,db,source:node.source,schema:node.schema,table:node.table,tableKind:node.tableKind});
+  register('openTableFromKeyboard',async()=>{
+    if(tree.selection.length===1&&tree.selection[0].kind==='table')
+      await boundedTables([tree.selection[0]],openTableNode);
+  });
+  register('openTable',async(node,selected)=>{
+    await boundedTables(tableSelection<Node|ConsoleNode>(node,selected),openTableNode);
+  });
+  register('tableDdl',async(node,selected)=>{
+    const tables=tableSelection<Node|ConsoleNode>(node,selected);
+    await boundedTables(tables,async table=>{
+      const db=engine();await connect(table.source,db);
+      await showTableDdl({context,db,source:table.source,schema:table.schema,table:table.table,tableKind:table.tableKind},tables.length>1);
+    });
   });
   register('openObject',async node=>{
     if(node?.kind!=='catalogObject')return;
@@ -1073,7 +1120,8 @@ export function activate(context:vscode.ExtensionContext) {
   // --- Object & Table Script Actions ---
   register('copyName',async (node,selected)=>{
     if(!node)return;
-    const nodes=selected?.some(item=>item===node)?selected:[node];
+    const nodes=node.kind==='table'?tableSelection<Node|ConsoleNode>(node,selected):
+      selected?.some(item=>item===node)?selected:[node];
     const names=nodes.flatMap(item=>{
       switch(item.kind){
         case 'source':return [item.source.name];
@@ -1086,17 +1134,31 @@ export function activate(context:vscode.ExtensionContext) {
     });
     if(names.length)await vscode.env.clipboard.writeText(names.join(', '));
   });
-  register('copyReference',async node=>{
+  register('copyReference',async(node,selected)=>{
     if(!node)return;
+    if(node.kind==='table'){
+      const tables=tableSelection<Node|ConsoleNode>(node,selected);
+      if(tables.length)await vscode.env.clipboard.writeText(tables.map(item=>
+        qualifiedName(item.source.driver,item.schema,item.table)).join(', '));
+      return;
+    }
     let ref='';
     if(node.kind==='schema')ref=quoteIdent(node.schema,node.source.driver);
-    else if(node.kind==='table')ref=qualifiedName(node.source.driver,node.schema,node.table);
     else if(node.kind==='column')ref=`${qualifiedName(node.source.driver,node.schema,node.table)}.${quoteIdent(node.name,node.source.driver)}`;
     else if(node.kind==='source')ref=node.source.name;
     else if(node.kind==='catalogObject')ref=node.label;
     if(!ref)return;
     await vscode.env.clipboard.writeText(ref);
     void vscode.window.showInformationMessage(`VS Code DB: Copied ${ref}`);
+  });
+  register('copySelectedTableSelects',async(node,selected)=>{
+    const tables=tableSelection<Node|ConsoleNode>(node,selected);
+    if(tables.length<2)return;
+    const source=tables[0].source;
+    if(!tables.every(table=>table.source.id===source.id))
+      throw new Error('Choose tables from the same connection for one set of SELECT statements.');
+    await vscode.env.clipboard.writeText(tables.map(table=>
+      generateTableScript('select',source.driver,table.schema,table.table,[])).join('\n'));
   });
   type ScriptAction=ScriptKind|'copyDdl'|'openDdl';
   async function openScript(node:Extract<Node,{kind:'table'}>,action:ScriptAction){
@@ -1153,23 +1215,23 @@ export function activate(context:vscode.ExtensionContext) {
     refresh.fire(undefined);
     return true;
   };
-  register('truncateTable',async node=>{
-    if(node?.kind!=='table')return;
+  register('truncateTable',async (node,selected)=>{
+    if(node?.kind!=='table'||(selected?.length??0)>1)return;
     const stmt=truncateTableSql(node.source.driver,node.schema,node.table);
     if(await runTableDdlAction(node.source,node.schema,stmt,'Truncate Table')){
       void vscode.window.showInformationMessage(`VS Code DB: Truncated ${node.schema}.${node.table}.`);
     }
   });
-  register('dropTable',async node=>{
-    if(node?.kind!=='table')return;
+  register('dropTable',async (node,selected)=>{
+    if(node?.kind!=='table'||(selected?.length??0)>1)return;
     const stmt=dropTableSql(node.source.driver,node.schema,node.table,node.tableKind);
     const label=node.tableKind==='view'?'Drop View':'Drop Table';
     if(await runTableDdlAction(node.source,node.schema,stmt,label)){
       void vscode.window.showInformationMessage(`VS Code DB: Dropped ${node.schema}.${node.table}.`);
     }
   });
-  register('renameTable',async node=>{
-    if(node?.kind!=='table')return;
+  register('renameTable',async (node,selected)=>{
+    if(node?.kind!=='table'||(selected?.length??0)>1)return;
     if(node.source.readOnly)throw new Error('This connection is read-only.');
     const newName=await vscode.window.showInputBox({title:`Rename ${node.schema}.${node.table}`,value:node.table,prompt:'New table name'});
     if(!newName?.trim()||newName.trim()===node.table)return;
@@ -1282,6 +1344,7 @@ export function activate(context:vscode.ExtensionContext) {
 
     const source=validNodes[0].source;
     const sameSource=validNodes.filter(n=>n.source.id===source.id);
+    if(sameSource.length!==validNodes.length)throw new Error('Choose tables from the same connection for one ER diagram.');
     const db=engine();
     await connect(source,db);
     const targets:DiagramTarget[]=[];

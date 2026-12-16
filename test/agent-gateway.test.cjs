@@ -147,3 +147,20 @@ for(const cancel of ['client','gateway'])test('agent IPC aborts active handlers 
   else gateway.dispose();
   await Promise.all([pending,done]);
 });
+
+test('disconnecting after a write was dispatched never invites a retry',options,async t=>{
+  if(!await canListen(t))return;
+  let ready;
+  const started=new Promise(resolve=>{ready=resolve;});
+  const {workspace,gateway}=await fixture(t,async(method,params,signal)=>{
+    assert.equal(method,'query');
+    assert.equal(params.mode,'write');
+    ready();
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+  });
+  const result=assert.rejects(callGateway(workspace,'query',{mode:'write',sql:'UPDATE fixture SET amount=130'}),
+    {code:'OUTCOME_UNKNOWN'});
+  await started;
+  gateway.dispose();
+  await result;
+});
