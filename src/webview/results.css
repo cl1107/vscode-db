@@ -50,7 +50,8 @@ main>p{padding:3px 10px;max-height:22vh;overflow:auto;overflow-wrap:anywhere}
 .output-log span{color:var(--muted);font-size:.92em}
 .result-body,.chart{display:flex;flex:1;min-height:70px;overflow:hidden}
 .grid{overflow:auto;flex:1;min-width:0;outline:none}
-table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:max-content;font-family:var(--vscode-editor-font-family,monospace);font-size:var(--vscode-editor-font-size,14px)}
+/* With a definite zero base, the colgroup alone sets the table width. */
+table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:0;font-family:var(--vscode-editor-font-family,monospace);font-size:var(--vscode-editor-font-size,14px)}
 th,td{box-sizing:border-box;height:24px;padding:0 6px;font-weight:400;white-space:pre;vertical-align:middle;text-align:left;border-right:1px solid var(--line);border-bottom:1px solid var(--line);overflow:hidden;text-overflow:ellipsis;user-select:none}
 thead th{position:sticky;top:0;z-index:1;background:var(--surface);padding:0 3px 0 6px}
 thead th.row-hdr{background:var(--surface)}
@@ -74,9 +75,10 @@ td[data-match][data-selected]{outline:1px solid var(--vscode-focusBorder);outlin
 tr[data-deleted] td{text-decoration:line-through;color:var(--vscode-errorForeground)}
 button.cell{float:right;padding:0 2px;color:var(--vscode-textLink-foreground)}
 .empty-grid{padding:10px}
-.grid td:has(.edit-cell){padding:0;overflow:visible;position:relative;z-index:2}
-.edit-cell{display:flex;align-items:center;gap:3px;background:var(--surface);padding-right:3px;min-width:128px}
-.edit-input{box-sizing:border-box;flex:1;min-width:0;height:23px;padding:1px 3px;resize:none;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-focusBorder);font:inherit}
+.grid td:has(.edit-cell){position:relative}
+.edit-cell{position:absolute;inset:0;display:flex;align-items:center;container-type:inline-size;background:var(--surface);border:1px solid var(--vscode-focusBorder)}
+@container (max-width:120px){.edit-null span{display:none}}
+.edit-input{box-sizing:border-box;flex:1;min-width:0;height:100%;padding:0 5px;resize:none;overflow:hidden;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:0;outline:none;font:inherit;line-height:21px;text-align:inherit}
 .edit-null{display:inline-flex;align-items:center;color:var(--muted);font-family:var(--vscode-font-family);font-size:.8em;white-space:nowrap;cursor:pointer}
 footer{align-self:center;max-width:100%;margin:4px 0;padding:2px 4px;color:var(--muted);border:1px solid var(--line);background:var(--popup);border-radius:8px;box-shadow:0 3px 14px var(--vscode-widget-shadow)}
 footer button{font-size:16px;padding:0 5px}

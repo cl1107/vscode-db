@@ -25,15 +25,15 @@ export function InlineEditor({label,value,onApply,onCancel,onFinish,onBlur}:Prop
         onFinish(e.key==='Tab'?(e.shiftKey?-1:1):0);
       }
     }}>
-    <textarea ref={input} autoFocus className="edit-input" rows={1} aria-label={label}
+    <textarea ref={input} autoFocus className="edit-input" rows={1} wrap="off" aria-label={label}
       placeholder={value===null?'NULL':''} value={value??''}
       onChange={e=>onApply(e.currentTarget.value)}/>
-    <label className="edit-null" onMouseDown={e=>e.preventDefault()}>
-      <input type="checkbox" checked={value===null} onChange={e=>{
+    <label className="edit-null" title="Set SQL NULL" onMouseDown={e=>e.preventDefault()}>
+      <input type="checkbox" aria-label="Set SQL NULL" checked={value===null} onChange={e=>{
         if(value!==null)previous.current=value;
         onApply(e.target.checked?null:previous.current);
         input.current?.focus();
-      }}/>NULL
+      }}/><span>NULL</span>
     </label>
   </div>;
 }

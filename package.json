@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "cl1107",
   "private": true,
   "engines": {

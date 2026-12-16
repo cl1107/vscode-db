@@ -13,6 +13,8 @@ import {looksLikeJson} from './json-preview';
 import {InlineEditor,ValueEditor} from './ResultEditors';
 import {ResultButton,ResultIcon} from './ResultButton';
 import {ResultChart} from './ResultChart';
+import {TableControls,tableDetail,type Snapshot} from './TableControls';
+import {GridActions} from './GridActions';
 import './results.css';
 
 declare function acquireVsCodeApi():{postMessage(message:unknown):void};
@@ -47,7 +49,8 @@ function range(a:number,b:number):number[] {
   return out;
 }
 
-function Results(){
+function Results({tableMode}:{tableMode:boolean}){
+  const [table,setTable]=useState<Snapshot>();
   const [state,setState]=useState<State>({kind:'state',documents:[],runs:[],busy:false});
   const [metadata,setMetadata]=useState<Metadata>();
   const [inspection,setInspection]=useState<Inspection>();
@@ -60,9 +63,20 @@ function Results(){
   const grid=useRef<HTMLElement>(null);
 
   useEffect(()=>{
-    const receive=(event:MessageEvent<State|Cell|Inspection|Metadata|{kind:'error'|'copied';message:string}>)=>{
+    const receive=(event:MessageEvent<Snapshot|{kind:'loading'|'cancelled'|'unchanged'}|State|Cell|Inspection|Metadata|{kind:'error'|'copied';message:string}>)=>{
       const data=event.data;
       if(!data||typeof data!=='object')return;
+      if(data.kind==='page'){
+        setTable(data);
+        setState({kind:'state',documents:[],runs:[],busy:false,runId:data.name,statement:0,
+          pageSize:data.limit,detail:tableDetail(data)});
+        setDrafts(new Map());
+        setError('');setNotice('');setCell(undefined);
+      }
+      if(tableMode&&(data.kind==='loading'||data.kind==='cancelled'||data.kind==='unchanged'||data.kind==='error')){
+        setState(previous=>({...previous,busy:data.kind==='loading'}));
+        if(data.kind==='unchanged')setDrafts(new Map());
+      }
       if(data.kind==='state'){
         setDrafts(previous=>{
           const next=new Map<string,DraftEdit>();
@@ -104,8 +118,16 @@ function Results(){
   const selected=runs.find(x=>x.id===runId);
   const send=useCallback((kind:string,payload:Record<string,unknown>={})=>{
     setError('');setNotice('');setCell(undefined);
+    if(table){
+      const revision=table.revision;
+      if(kind==='csvAll'||kind==='reference')setState(previous=>({...previous,busy:true}));
+      if(kind==='refresh')vscode.postMessage({kind:'page',direction:'refresh',revision});
+      else if(kind==='page'&&payload.size)vscode.postMessage({kind:'limit',value:payload.size,revision});
+      else vscode.postMessage({kind,revision,...payload});
+      return;
+    }
     vscode.postMessage({kind,runId,statement,...payload});
-  },[runId,statement]);
+  },[runId,statement,table]);
 
   const rowsDetail=detail?.kind==='rows'?detail:undefined;
   const edit=rowsDetail?.edit;
@@ -133,7 +155,7 @@ function Results(){
   const [panel,setPanel]=useState<Panel>();
   const [bottom,setBottom]=useState(false);
   const [format,setFormat]=useState<Extractor>('csv');
-  const clipboardFormat=format==='csv'||format==='oneRow'?format:'tsv';
+  const clipboardFormat=!table&&(format==='csv'||format==='oneRow')?format:'tsv';
   const [exporting,setExporting]=useState(false);
   const [showOutput,setShowOutput]=useState(false);
   const [search,setSearch]=useState(emptySearch);
@@ -141,6 +163,12 @@ function Results(){
   const [filters,setFilters]=useState<FilterMap>(new Map());
   const [filter,setFilter]=useState<{column:number;x:number;y:number}>();
   const [widths,setWidths]=useState<number[]>([]);
+  const columnWidths=useMemo(()=>rowsDetail?.columns.map((field,i)=>{
+    const header=Math.max(90,field.name.length*8+74);
+    if(!table)return Math.min(270,header);
+    const length=Math.max(0,...table.data.rows.map(row=>row[i]?.length??0));
+    return Math.min(340,Math.max(header+8,length*9+34));
+  })??[],[rowsDetail,table]);
   const [searchOpen,setSearchOpen]=useState(false);
   const [sort,setSort]=useState<{column:number;direction:number}>();
   const pending=useRef<(Action&{runId?:string;statement?:number;offset:number})|undefined>(undefined);
@@ -200,7 +228,7 @@ function Results(){
     setSelection(undefined);setMenu(undefined);setActive(undefined);setFilter(undefined);
     setFilters(new Map());setSort(undefined);setChart(false);setSearchOpen(false);changeSearch(emptySearch);
     pending.current=undefined;
-  },[runId,statement,rowsDetail?.offset,state.pageSize]);
+  },[runId,statement,rowsDetail?.offset,state.pageSize,table]);
 
   function resizeColumn(column:number,start:number,width:number){
     const move=(event:PointerEvent)=>setWidths(current=>{
@@ -219,7 +247,7 @@ function Results(){
   }
 
   useEffect(()=>{
-    if(edit)vscode.postMessage({kind:'dirty',runId,statement,editId:edit.id,dirty:editing});
+    if(edit&&!table)vscode.postMessage({kind:'dirty',runId,statement,editId:edit.id,dirty:editing});
   },[edit?.id,editing,runId,statement]);
 
   function valueAt(row:number,column:number){
@@ -233,7 +261,7 @@ function Results(){
   const focus=selection?.focus;
   const inspectRow=focus&&rowsDetail?focus.row+rowsDetail.offset:undefined;
   const inspectColumn=focus?.column;
-  const needsValue=panel&&focus&&rowsDetail?.rows[focus.row]?.[focus.column]?.expand&&
+  const needsValue=!table&&panel&&focus&&rowsDetail?.rows[focus.row]?.[focus.column]?.expand&&
     !stagedByCell.has(`${focus.row}:${focus.column}`);
   useEffect(()=>{
     if(needsValue&&!busy)vscode.postMessage({kind:'inspect',runId,statement,row:inspectRow,column:inspectColumn});
@@ -260,7 +288,7 @@ function Results(){
 
   function openValue(row:number,column:number){
     if(!rowsDetail||runId===undefined||statement===undefined)return;
-    if(stagedByCell.has(`${row}:${column}`)||row>=pageLength){
+    if(table||stagedByCell.has(`${row}:${column}`)||row>=pageLength){
       setCell({kind:'cell',runId,statement,label:rowsDetail.columns[column].name,value:valueAt(row,column)});
     }else send('cell',{row:rowsDetail.offset+row,column});
   }
@@ -280,8 +308,9 @@ function Results(){
     if(action.kind==='add'){
       const row=Array.from({length:10},(_,i)=>pageLength+i).find(i=>!draft.added.includes(i));
       if(row===undefined)return;
-      updateDraft({...draft,added:[...draft.added,row]});
       const column=edit.columns.findIndex(c=>c.insertable);
+      if(column<0){setError('No insertable columns.');return;}
+      updateDraft({...draft,added:[...draft.added,row]});
       selectCell(row,column,false);
       setActive({row,column,dialog:/^jsonb?$/i.test(edit.columns[column].typeName)});
       return;
@@ -350,6 +379,17 @@ function Results(){
       return;
     }
     setActive(undefined);
+    if(table){
+      const changes=draftChanges.filter(c=>c.row<pageLength&&!draft.deleted.includes(c.row));
+      const inserts=draft.added.map(row=>draftChanges.filter(c=>c.row===row));
+      if(inserts.some(entries=>entries.some(c=>c.value===null))){
+        setError('New rows require a value or DEFAULT. Use Set DEFAULT to omit a column.');
+        return;
+      }
+      setState(previous=>({...previous,busy:true}));
+      send('save',{changes,deleted:draft.deleted,inserts});
+      return;
+    }
     send('saveEdits',{editId:edit.id,changes:draftChanges.filter(c=>!draft.deleted.includes(c.row)),deleted:draft.deleted,added:draft.added});
   }
 
@@ -359,7 +399,7 @@ function Results(){
       setError('Save or revert the selected rows before copying captured data.');
       return;
     }
-    send('copySelection',{rows:visible.filter(i=>selectedRowSet.has(i)).map(r=>rowsDetail.offset+r),columns:selection.columns,format});
+    send('copySelection',{rows:visible.filter(i=>selectedRowSet.has(i)).map(r=>table?r:rowsDetail.offset+r),columns:selection.columns,format});
   }
 
   function copyText(text:string,label:string){
@@ -495,7 +535,7 @@ function Results(){
 
   useEffect(()=>{
     const key=(e:globalThis.KeyboardEvent)=>{
-      if(document.querySelector('dialog[open]')||showOutput||exporting||filter||!state.tabs?.some(t=>t.id===runId&&t.statement===statement))return;
+      if(document.querySelector('dialog[open]')||showOutput||exporting||filter||(!table&&!state.tabs?.some(t=>t.id===runId&&t.statement===statement)))return;
       if(e.isComposing||!rowsDetail||active?.dialog||cell||!(e.ctrlKey||e.metaKey))return;
       if(e.key==='Enter'&&editing){e.preventDefault();saveEdits();}
       if(e.key.toLowerCase()==='f'){
@@ -543,6 +583,9 @@ function Results(){
       }
       browse.push({label:'Column Filter…',run:()=>setFilter({column,x:menu.x,y:menu.y})});
     }
+    if(table?.hasReferences&&!editing&&!busy&&selection.rows.length===1){
+      browse.push({label:'Open referenced rows',run:()=>send('reference',{row})});
+    }
     if(filters.size)browse.push({label:'Clear All Local Filters',run:()=>applyFilters(new Map())});
     contextGroups.push([...browse,{label:'View',items:inspect}]);
     if(rowsDetail.editable&&!busy&&(!matching?.reason||edit)){
@@ -575,34 +618,48 @@ function Results(){
     }
   }
   const tabs=state.tabs??[];
-  const output=showOutput||!tabs.some(tab=>tab.id===runId&&tab.statement===statement);
-  if(!detail||!selected||runId===undefined||statement===undefined)return <main><p>No SQL result yet.</p></main>;
+  const output=showOutput||!table&&!tabs.some(tab=>tab.id===runId&&tab.statement===statement);
+  if(tableMode&&!table)return <main>{error?<><p role="alert">{error}</p>
+    <button onClick={()=>vscode.postMessage({kind:'ready'})}>Retry</button></>:<p>Loading table…</p>}</main>;
+  if(!detail||(!selected&&!table)||runId===undefined||statement===undefined)return <main><p>No SQL result yet.</p></main>;
   return <main>
-    <ResultTabs documents={state.documents} tabs={tabs} runId={runId} statement={statement} canOpen={!!state.canOpen}
-      busy={busy} dirty={editing} output={output} setOutput={setShowOutput} send={send}/>
+    {!table&&<ResultTabs documents={state.documents} tabs={tabs} runId={runId} statement={statement} canOpen={!!state.canOpen}
+      busy={busy} dirty={editing} output={output} setOutput={setShowOutput} send={send}/>}
     {error&&<p className="error" role="alert">{error}</p>}
     {notice&&<p className="copied" role="status">{notice}</p>}
     {output||detail.kind!=='rows'?<Output lines={state.output??[]} send={send}/>:<>
       <div className="toolbar result-toolbar" role="toolbar" aria-label="Result actions">
+        {!table&&<>
         <ResultButton icon="table" label="Table" aria-pressed={!chart} onClick={()=>setChart(false)}/>
         <ResultButton icon="chart" label="Chart" aria-pressed={chart} onClick={()=>setChart(true)}/>
         <span className="separator"/>
-        <ResultButton icon="refresh" label="Rerun Query" disabled={busy||editing||!detail.refreshable} onClick={()=>send('refresh')}/>
-        <ResultButton icon="pin" label={selected.pinned?'Unpin Tab':'Pin Tab'} disabled={busy} aria-pressed={selected.pinned} onClick={()=>send('pin')}/>
+        </>}
+        <ResultButton icon="refresh" label={table?"Refresh":"Rerun Query"} disabled={busy||editing||!detail.refreshable} onClick={()=>send('refresh')}/>
+        {selected&&<ResultButton icon="pin" label={selected.pinned?'Unpin Tab':'Pin Tab'} disabled={busy} aria-pressed={selected.pinned} onClick={()=>send('pin')}/>}
         {!chart&&<ResultButton icon="search" label="Search" aria-pressed={searchOpen} onClick={()=>searchOpen?closeSearch():setSearchOpen(true)}/>}
+        {table&&<button disabled={busy} onClick={()=>send('ddl')}>DDL</button>}
         {detail.editable&&(!matching?.reason||edit)&&<>
           <ResultButton icon="add" label="Add Row" disabled={busy||draft.added.length>=10} onClick={()=>{setChart(false);perform({kind:'add'});}}/>
-          <ResultButton icon="revert" label="Revert" disabled={busy||!editing} onClick={()=>send('discardEdits',{editId:edit?.id})}/>
+          <ResultButton icon="revert" label="Revert" disabled={busy||!editing} onClick={()=>{
+            if(table){updateDraft(emptyDraft);setActive(undefined);setSelection(undefined);}
+            else send('discardEdits',{editId:edit?.id});
+          }}/>
           <ResultButton icon="submit" label="Submit" title={`Submit changes to ${changedRows.size} row(s) · Ctrl/Cmd+Enter`}
             disabled={busy||!editing} onClick={saveEdits}/>
         </>}
         {busy&&<span role="status" className="spinner"/>}
         <div className="spacer"/>
+        {table?<GridActions label="CSV" disabled={busy||editing} actions={[
+          {label:'Current page as CSV',run:()=>send('csv')},
+          {label:'All filtered rows as CSV',run:()=>send('csvAll')}
+        ]}/>:<>
         <FormatSelect format={format} change={setFormat}/>
         <ResultButton icon="export" label="Export Data" disabled={busy||editing} onClick={()=>setExporting(true)}/>
+        </>}
         {!chart&&<ResultButton icon="panel" label="Show Record / Value / Aggregates" aria-pressed={!!panel}
           onClick={()=>setPanel(panel?undefined:'Record')}/>}
       </div>
+      {table&&<TableControls snapshot={table} blocked={busy||editing} send={send}/>}
       {exporting&&<ResultExport format={format} change={setFormat} send={send} close={()=>setExporting(false)}
         rows={visible.map(i=>detail.offset+i)} selection={visible.filter(i=>selectedRowSet.has(i)).map(r=>detail.offset+r)}/>}
       {searchOpen&&!chart&&<SearchBar search={search} change={changeSearch} count={matches.hits.length}
@@ -611,7 +668,7 @@ function Results(){
         values={detail.rows.map(row=>row[filter.column].value)} filters={filters}
         change={applyFilters} close={()=>setFilter(undefined)}/>}
       {matching?.reason&&!edit&&detail.editable&&<p className="notice">Read-only: {matching.reason}</p>}
-      {(detail.hasMore||detail.cutCount>0)&&<p className="notice" role="status">
+      {!table&&(detail.hasMore||detail.cutCount>0)&&<p className="notice" role="status">
         {detail.hasMore?'More rows exist beyond the capture limit. Paging never reruns the SQL. ':' '}
         {detail.cutCount>0?`${detail.cutCount.toLocaleString()} cell(s) exceeded the capture limit.`:''}
       </p>}
@@ -627,14 +684,15 @@ function Results(){
           <table>
             <colgroup>
               <col style={{width:Math.max(40,String(detail.total).length*9+16)}}/>
-              {detail.columns.map((field,i)=><col key={i} style={{width:widths[i]??Math.min(270,Math.max(90,field.name.length*8+74))}}/>)}
+              {columnWidths.map((width,i)=><col key={i} style={{width:widths[i]??width}}/>)}
             </colgroup>
             <thead><tr>
               <th scope="col" className="row-hdr" title="Select all visible rows" aria-label="Select all visible rows" onClick={selectAllRows}></th>
               {detail.columns.map((col,i)=>{
-                const sorted=sort?.column===i;
-                const direction=sort?.direction===1?'ascending':'descending';
-                const arrow=sort?.direction===1?'↑':'↓';
+                const sorted=table?table.sort?.column===col.name:sort?.column===i;
+                const ascending=table?!table.sort?.descending:sort?.direction===1;
+                const direction=ascending?'ascending':'descending';
+                const arrow=ascending?'↑':'↓';
                 return <th key={i} scope="col" title={col.typeName}
                 aria-sort={sorted?direction:'none'}>
                 <div className="column-head">
@@ -647,10 +705,11 @@ function Results(){
                     const box=e.currentTarget.getBoundingClientRect();
                     setFilter({column:i,x:box.left,y:box.bottom});
                   }}/>
-                  <button className="icon-button" title={'Sort '+col.name} aria-label={'Sort '+col.name} onClick={()=>{
+                  <button className="icon-button" title={'Sort '+col.name} aria-label={'Sort '+col.name} disabled={!!table&&(busy||editing)} onClick={()=>{
+                    if(table){send('sort',{column:col.name});return;}
                     setSelection(undefined);setMatchIndex(0);
                     if(!sorted)setSort({column:i,direction:1});
-                    else if(sort.direction===1)setSort({column:i,direction:-1});
+                    else if(sort?.direction===1)setSort({column:i,direction:-1});
                     else setSort(undefined);
                   }}>{sorted?arrow:<ResultIcon icon="sort"/>}</button>
                   <span className="resize" onPointerDown={e=>{
@@ -717,23 +776,23 @@ function Results(){
           editable={panelEditable}
           apply={(column,commit)=>{if(focus)perform({kind:'cell',row:focus.row,column,commit});}}/>}
       </div>}
-      {!chart&&<footer className="toolbar" aria-label="Result pages" title={`${detail.total} captured rows · ${Math.round(detail.elapsedMs)} ms`}>
+      {!chart&&<footer className="toolbar" aria-label="Result pages" title={table?table.name:`${detail.total} captured rows · ${Math.round(detail.elapsedMs)} ms`}>
         {filters.size>0&&<>
           <span role="status">{candidates.length} of {pageLength} on page</span>
           <ResultButton icon="close" label="Clear All Local Filters" onClick={()=>applyFilters(new Map())}/>
           <span className="separator"/>
         </>}
         {detail.pages>1&&<>
-          <button aria-label="First page" disabled={busy||editing||detail.index===0} onClick={()=>send('page',{direction:'first'})}>«</button>
+          {!table&&<button aria-label="First page" disabled={busy||editing||detail.index===0} onClick={()=>send('page',{direction:'first'})}>«</button>}
           <button aria-label="Previous" disabled={busy||editing||detail.index===0} onClick={()=>send('page',{direction:'previous'})}>‹</button>
-          <span>{detail.offset+1}–{detail.offset+detail.rows.length} of {detail.total}{detail.hasMore&&'+'}</span>
+          <span>{detail.offset+1}–{detail.offset+detail.rows.length}{!table&&<> of {detail.total}{detail.hasMore&&'+'}</>}</span>
           <button aria-label="Next" disabled={busy||editing||detail.index+1>=detail.pages} onClick={()=>send('page',{direction:'next'})}>›</button>
-          <button aria-label="Last page" disabled={busy||editing||detail.index+1>=detail.pages} onClick={()=>send('page',{direction:'last'})}>»</button>
+          {!table&&<button aria-label="Last page" disabled={busy||editing||detail.index+1>=detail.pages} onClick={()=>send('page',{direction:'last'})}>»</button>}
         </>}
         <select aria-label="Page size" disabled={busy||editing} value={detail.pages===1?'count':state.pageSize}
           onChange={e=>send('page',{size:Number(e.target.value)})}>
           {detail.pages===1&&<option hidden value="count">{detail.total}{detail.hasMore&&'+'} rows</option>}
-          {[...new Set([25,50,100,200,500,state.pageSize??100])].sort((a,b)=>a-b).map(size=><option key={size} value={size}>{size}</option>)}
+          {(table?[25,50,100]:[...new Set([25,50,100,200,500,state.pageSize??100])].sort((a,b)=>a-b)).map(size=><option key={size} value={size}>{size}</option>)}
         </select>
       </footer>}
       {menu&&selection&&<CopyMenu x={menu.x} y={menu.y} rowCount={selection.rows.length}
@@ -745,4 +804,4 @@ function Results(){
   </main>;
 }
 const root=document.getElementById('root');
-if(root)createRoot(root).render(<Results/>);
+if(root)createRoot(root).render(<Results tableMode={root.hasAttribute('data-table')}/>);
