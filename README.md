@@ -23,6 +23,10 @@
 - **快速定位**：支持跨 Schema 模糊搜表（**Search Tables**）与树内过滤（**Filter Tables in Tree**）。
 - **对象快捷操作**：支持查看/打开 DDL、生成 `SELECT` / `INSERT` / `UPDATE` / `DELETE` 脚本、复制限定名、表重命名 / Truncate / Drop（均预览 SQL 并确认），以及 PostgreSQL 建库/删库。
 
+### 表和视图的选择
+
+在 **Connections** 表树单击选择，双击或按 `Enter` 打开数据；单击左侧箭头展开字段。可以用 `Shift` 连选，或按 VS Code 的多选修饰键（默认 macOS `Cmd`，Linux/Windows `Ctrl`）点选。右击已选表或视图时，可以批量打开数据、查看 DDL、复制名称或限定名、复制 SELECT 脚本，同一连接下也能生成 ER 图。批量复制 SELECT 不执行 SQL。重命名、清空和删除仍限定单项。这些操作不改全局的 VS Code 列表设置。
+
 ### SQL 编辑器与控制台
 - **Query Consoles 与文件绑定**：在 **Query Consoles** 侧栏管理持久 SQL 文件，普通 `.sql` 文件也可随时绑定连接与 Schema，冷启动自动恢复绑定状态。
 - **多入口快捷切换 Schema**：通过 **VS Code DB: Switch Schema** 命令、编辑器顶部 CodeLens、右上角工具栏、右键菜单、左下角两段式状态栏或 Consoles 视图一步搜索并切换 Schema。
