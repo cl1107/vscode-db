@@ -97,7 +97,8 @@ VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图�
 | `vscode-db.confirmUnsafeStatements` | `true` | 可写连接执行无 `WHERE` 的 `DELETE` / `UPDATE`、`TRUNCATE`、`DROP` 前二次确认 |
 | `vscode-db.promptParameters` | `true` | 执行含 `:param` 或 `${param}` 的 SQL 时弹窗收集参数 |
 | `vscode-db.showEditorCodeLens` | `true` | 在 SQL 编辑器顶部显示连接、Schema 切换与运行 CodeLens |
-| `vscode-db.showSelectionCodeLens` | `true` | 选中 SQL 时在其上方显示 Run Selection / Explain / Copy 操作栏 |
+
+选中文字不会在编辑器里插入 CodeLens。选中 SQL 后可从编辑器工具栏或右键菜单执行 Run / Explain；仅复制就用系统的复制快捷键。
 
 ## 安全与使用说明
 

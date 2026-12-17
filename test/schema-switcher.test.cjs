@@ -297,7 +297,6 @@ test('SqlHeaderCodeLensProvider renders lenses for unbound, loading, bound, disa
   let state={kind:'unbound'};
   const provider=new mod.SqlHeaderCodeLensProvider({
     isEnabled:()=>enabled,
-    selectionEnabled:()=>true,
     isIgnored:()=>ignored,
     resolve:()=>state
   });
@@ -342,30 +341,26 @@ test('SqlHeaderCodeLensProvider renders lenses for unbound, loading, bound, disa
   provider.dispose();
 });
 
-test('SQL selection actions share the first line with the header and respect independent settings',()=>{
+test('SQL CodeLens layout is identical throughout mouse selection, including line zero',()=>{
   const {vscode}=createVscodeHarness();
   const {SqlHeaderCodeLensProvider}=loadWithVscode('src/schema-switcher.ts',vscode);
-  let header=true,actions=true,text='select 1';
+  let enabled=true;
   const provider=new SqlHeaderCodeLensProvider({
-    isEnabled:()=>header,selectionEnabled:()=>actions,isIgnored:()=>false,resolve:()=>({kind:'unbound'})
+    isEnabled:()=>enabled,isIgnored:()=>false,resolve:()=>({kind:'unbound'})
   });
-  const document={languageId:'sql',uri:'file:///orders.sql',version:2,getText:()=>text,offsetAt:p=>p.character};
-  const selection=new vscode.Range(0,0,0,8);
+  const document={languageId:'sql',getText:()=> 'insert into orders values (1)'};
+  const selection=new vscode.Range(0,0,0,0);
   const editor={document,selection,selections:[selection]};
   vscode.window.activeTextEditor=editor;
-  const commands=()=>provider.provideCodeLenses(document).map(lens=>lens.command.command);
-  const toolbar=Array(3).fill('vscode-db.selectionAction');
-  assert.deepEqual(commands(),['vscode-db.bindConnection',...toolbar]);
-  header=false;
-  assert.deepEqual(commands(),toolbar);
-  actions=false;
-  assert.deepEqual(commands(),[]);
-  actions=true;
-  text='   ';
-  assert.deepEqual(commands(),[]);
-  text='select 1';
-  editor.selections=[selection,selection];
-  assert.deepEqual(commands(),[]);
+  const header=provider.provideCodeLenses(document);
+  for(const range of [new vscode.Range(0,0,0,8),new vscode.Range(2,0,5,8),new vscode.Range(0,0,0,0)]){
+    editor.selection=range;
+    editor.selections=[range];
+    assert.deepEqual(provider.provideCodeLenses(document),header);
+  }
+  assert.deepEqual(header.map(lens=>lens.command.command),['vscode-db.bindConnection','vscode-db.query']);
+  enabled=false;
+  assert.deepEqual(provider.provideCodeLenses(document),[]);
   provider.dispose();
 });
 

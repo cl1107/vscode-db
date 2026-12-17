@@ -17,7 +17,7 @@ import {openTable,showTableDdl} from './table';
 import {TableActivation,tableKey,tableSelection} from './tree-table-interaction';
 import {registerSqlCompletion} from './completion';
 import {SqlContexts,type SqlBinding} from './sql-context';
-import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel,sqlSelection} from './schema-switcher';
+import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel} from './schema-switcher';
 import {ConsolesTreeProvider,type ConsoleNode} from './consoles-view';
 import {isObjectDocument,openObjectDocument,schemaObjectNodes,tableObjectNodes,type ObjectNode} from './objects';
 import {ResultWorkbench} from './results';
@@ -85,9 +85,7 @@ export function activate(context:vscode.ExtensionContext) {
   bar.command='vscode-db.bindConnection';
   const schemaBar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
   schemaBar.command='vscode-db.switchSchema';
-  let hadSelection=vscode.window.activeTextEditor?.selection.isEmpty===false;
   const codeLens=new SqlHeaderCodeLensProvider({
-    selectionEnabled:()=>settings().get<boolean>('showSelectionCodeLens',true),
     isEnabled:()=>settings().get<boolean>('showEditorCodeLens',true),
     isIgnored:document=>isObjectDocument(document),
     resolve:document=>{
@@ -1667,24 +1665,8 @@ export function activate(context:vscode.ExtensionContext) {
         const owner=doc.isUntitled?untitledResults.get(doc):doc.uri.toString();
         if(owner)void workbench.follow(owner);
       }
-      hadSelection=Boolean(editor&&!editor.selection.isEmpty);
       updateBar();
       codeLens.refresh();
-    }),
-    vscode.window.onDidChangeTextEditorSelection(({textEditor})=>{
-      if(textEditor.document.languageId!=='sql'||textEditor!==vscode.window.activeTextEditor)return;
-      const selected=textEditor.selections.length===1&&!textEditor.selection.isEmpty;
-      if(selected||hadSelection)codeLens.refresh();
-      hadSelection=selected;
-    }),
-    vscode.commands.registerCommand('vscode-db.selectionAction',async(action:string,expected:ReturnType<typeof sqlSelection>)=>{
-      const editor=vscode.window.activeTextEditor;
-      if(!editor||isObjectDocument(editor.document))return;
-      const current=sqlSelection(editor);
-      if(!current||!expected||current.uri!==expected.uri||current.version!==expected.version||
-        current.from!==expected.from||current.to!==expected.to)return;
-      if(action==='copy')return vscode.env.clipboard.writeText(editor.document.getText(editor.selection));
-      if(action==='query'||action==='explainPlan')return vscode.commands.executeCommand(`vscode-db.${action}`);
     }),
     vscode.workspace.onDidCloseTextDocument(document=>{
       const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
@@ -1698,7 +1680,7 @@ export function activate(context:vscode.ExtensionContext) {
       if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
         activeQuery?.abort();sidecar?.dispose();sidecar=undefined;schemaCache.invalidate();sourcesSynced=false;hydrateAttempted=false;refresh.fire(undefined);updateBar();codeLens.refresh();
       }
-      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')||event.affectsConfiguration('vscode-db.showSelectionCodeLens')){
+      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')){
         codeLens.refresh();
       }
     })
