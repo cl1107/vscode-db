@@ -364,6 +364,73 @@ test('SQL CodeLens layout is identical throughout mouse selection, including lin
   provider.dispose();
 });
 
+test('fixed statement CodeLens stays put on selection and rejects stale parse results',async()=>{
+  const {vscode}=createVscodeHarness();
+  const {StatementCodeLenses,matchesStatement}=loadWithVscode('src/statement-lens.ts',vscode);
+  const {SqlHeaderCodeLensProvider}=loadWithVscode('src/schema-switcher.ts',vscode);
+  const text="-- header\nINSERT INTO a VALUES ('汉😀;');\r\nSELECT 2; SELECT 3;\nSELECT 4;";
+  const lineStarts=[0,...[...text.matchAll(/\n/g)].map(m=>m.index+1)];
+  const slices=[[0,text.indexOf(";'")+2],[text.indexOf('SELECT 2'),text.indexOf('; SELECT 3')],
+    [text.indexOf('SELECT 3'),text.indexOf(';\nSELECT 4')],[text.indexOf('SELECT 4'),text.length-1]];
+  // Use the exact UTF-16 offsets the pinned sidecar returns.
+  slices[0][1]=text.indexOf(';\r');
+  const spans=slices.map(([from,to])=>({from,to,text:text.slice(from,to)}));
+  let versionText=text;
+  const document={
+    uri:{toString:()=>'file:///fixed.sql'},version:1,lineCount:lineStarts.length,
+    getText:()=>versionText,
+    positionAt:offset=>({line:lineStarts.findLastIndex(start=>start<=offset)}),
+    offsetAt:()=>versionText.length,
+    lineAt:()=>({range:{end:{}}})
+  };
+  const calls=[];
+  const nextCall=async n=>{
+    for(let i=0;calls.length<n&&i<100;i++)await new Promise(r=>setTimeout(r,5));
+    assert.equal(calls.length,n);
+  };
+  let changes=0;
+  let bound=true;
+  const parser=new StatementCodeLenses({
+    context:()=>bound?{key:'test',binding:'target binding',parse:sql=>new Promise(resolve=>calls.push({sql,resolve}))}:undefined,
+    changed:()=>changes++,debounceMs:0
+  });
+  const provider=new SqlHeaderCodeLensProvider({isEnabled:()=>true,isIgnored:()=>false,
+    resolve:()=>({kind:'bound',source:mysqlSource,manualTransaction:false}),statementLenses:doc=>parser.provide(doc)});
+  const fixed=()=>provider.provideCodeLenses(document).filter(lens=>lens.command.command.endsWith('StatementLens'));
+  const tick=()=>new Promise(r=>setTimeout(r,5));
+  try{
+    assert.deepEqual(fixed(),[]);
+    await nextCall(1);
+    calls[0].resolve(spans);await tick();
+    const original=fixed();
+    assert.deepEqual(original.map(l=>[l.range.start.line,l.command.command]),[
+      [1,'vscode-db.runStatementLens'],[1,'vscode-db.explainStatementLens'],
+      [3,'vscode-db.runStatementLens'],[3,'vscode-db.explainStatementLens']
+    ]);
+    const payload=original[0].command.arguments[0];
+    assert.equal(matchesStatement(text,spans[0],payload),true);
+    assert.equal(matchesStatement(text,{...spans[0],text:'SELECT 99'},payload),false);
+    for(const selection of [new vscode.Range(1,0,1,12),new vscode.Range(1,0,3,8),new vscode.Range(3,0,3,0)]){
+      vscode.window.activeTextEditor={document,selection};
+      assert.deepEqual(fixed(),original);
+    }
+    assert.equal(calls.length,1);
+    assert.equal(changes,1);
+    document.version=2;
+    assert.deepEqual(fixed(),original);
+    await nextCall(2);
+    document.version=3;
+    assert.deepEqual(fixed(),original);
+    await nextCall(3);
+    calls[1].resolve([]);await tick();
+    assert.equal(changes,1,'older parse must not clear the buttons');
+    calls[2].resolve(spans);await tick();
+    assert.ok(fixed().every(l=>l.command.arguments[0].version===3));
+    bound=false;
+    assert.deepEqual(fixed(),[]);
+  }finally{parser.dispose();provider.dispose();}
+});
+
 test('SqlContexts.bindUri updates schema while preserving console id and persisting to globalState',async()=>{
   const {vscode}=createVscodeHarness();
   const {SqlContexts}=loadWithVscode('src/sql-context.ts',vscode);

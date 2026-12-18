@@ -21,6 +21,7 @@ export type SqlHeaderState =
 export interface SqlHeaderResolver {
   isEnabled():boolean;
   isIgnored(document:vscode.TextDocument):boolean;
+  statementLenses?(document:vscode.TextDocument):vscode.CodeLens[];
   resolve(document:vscode.TextDocument):SqlHeaderState;
 }
 
@@ -254,12 +255,12 @@ export class SqlHeaderCodeLensProvider implements vscode.CodeLensProvider, vscod
 
   provideCodeLenses(document:vscode.TextDocument):vscode.CodeLens[] {
     if(this.resolver.isIgnored(document))return [];
-    // A selection can change on every mouse move. Only the document header
-    // contributes a lens, so dragging never inserts a line under the pointer.
-    return this.resolver.isEnabled()?this.#header(document):[];
+    if(!this.resolver.isEnabled())return [];
+    const statements=this.resolver.statementLenses?.(document)??[];
+    return [...this.#header(document,statements.some(lens=>lens.range.start.line===0)),...statements];
   }
 
-  #header(document:vscode.TextDocument):vscode.CodeLens[] {
+  #header(document:vscode.TextDocument,hasFirstStatement:boolean):vscode.CodeLens[] {
     const top=new vscode.Range(0,0,0,0);
     const state=this.resolver.resolve(document);
     switch(state.kind){
@@ -305,11 +306,11 @@ export class SqlHeaderCodeLensProvider implements vscode.CodeLensProvider, vscod
             tooltip:'Switch active schema for this SQL editor',
             command:'vscode-db.switchSchema'
           }),
-          new vscode.CodeLens(top,{
+          ...(hasFirstStatement?[]:[new vscode.CodeLens(top,{
             title:'$(play) Run',
             tooltip:'Run selected or current SQL statement',
             command:'vscode-db.query'
-          })
+          })])
         ];
       default:{
         const _exhaustive:never=state;

@@ -81,22 +81,45 @@ exports.run=async()=>{
       'Connected schema completion should offer the real table column: '+JSON.stringify(completions.items.map(item=>item.label)));
     consoleEditor.selection=new vscode.Selection(new vscode.Position(2,0),new vscode.Position(2,0));
     await consoleEditor.edit(builder=>builder.replace(consoleEditor.document.lineAt(2).range,'SELECT value,NULL FROM test_rows;'));
+    await consoleEditor.edit(builder=>builder.insert(consoleEditor.document.lineAt(2).range.end,'\nSELECT 99;'));
     const selectedLine=consoleEditor.document.lineAt(2).range;
-    consoleEditor.selection=new vscode.Selection(selectedLine.end,selectedLine.start);
-    const selectionActions=async()=>{
+    const otherLine=consoleEditor.document.lineAt(3).range;
+    const actions=async()=>{
       const items=await vscode.commands.executeCommand('vscode.executeCodeLensProvider',consoleEditor.document.uri,20);
-      return items.filter(lens=>lens.command?.command==='vscode-db.selectionAction');
+      return items.filter(lens=>lens.command?.command.endsWith('StatementLens'));
     };
-    const actions=await selectionActions();
-    assert.deepEqual(actions.map(lens=>lens.command.arguments[0]),['query','explainPlan','copy']);
-    assert.ok(actions.every(lens=>lens.range.start.line===2));
+    const waitForActions=async version=>{
+      for(let i=0;i<100;i++){
+        const found=await actions();
+        if(found.length===4&&found.every(lens=>lens.command.arguments[0].version===version))return found;
+        await new Promise(resolve=>setTimeout(resolve,35));
+      }
+      throw new Error('Expected two fixed SQL CodeLens pairs');
+    };
+    const original=await waitForActions(consoleEditor.document.version);
+    assert.deepEqual(original.map(lens=>lens.range.start.line),[2,2,3,3]);
+    const signature=items=>items.map(lens=>[lens.command.command,lens.range.start.line,lens.command.arguments[0]]);
     const invoke=lens=>vscode.commands.executeCommand(lens.command.command,...lens.command.arguments);
-    consoleEditor.selection=new vscode.Selection(selectedLine.start,selectedLine.start);
-    assert.equal((await selectionActions()).length,0);
-    await invoke(actions[0]);
-    assert.equal(api.resultsVisible,false);
-    consoleEditor.selection=new vscode.Selection(selectedLine.start,selectedLine.end);
-    await invoke((await selectionActions())[0]);
+    for(const selection of [new vscode.Selection(selectedLine.start,selectedLine.end),
+      new vscode.Selection(otherLine.end,selectedLine.start),new vscode.Selection(otherLine.start,otherLine.end)]){
+      consoleEditor.selection=selection;
+      assert.deepEqual(signature(await actions()),signature(original));
+    }
+    const query=db.query.bind(db);
+    const queries=[];
+    db.query=(opts,signal)=>{queries.push(opts.text.slice(opts.from,opts.to));return query(opts,signal);};
+    try{
+      await consoleEditor.edit(builder=>builder.insert(otherLine.end,' '));
+      await invoke(original[0]); // stale document must not run
+      assert.deepEqual(queries,[]);
+      const current=await waitForActions(consoleEditor.document.version);
+      const line=consoleEditor.document.lineAt(3).range;
+      consoleEditor.selection=new vscode.Selection(line.start,line.end);
+      await invoke(current[0]);
+      assert.deepEqual(queries,['SELECT value,NULL FROM test_rows']);
+      assert.equal(consoleEditor.selection.start.line,3);
+      assert.equal(consoleEditor.selection.end.line,3);
+    }finally{db.query=query;}
     const checkResults=async()=>{
       const deadline=Date.now()+8000;
       while(!api.resultsVisible&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
