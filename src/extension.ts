@@ -17,7 +17,8 @@ import {openTable,showTableDdl} from './table';
 import {TableActivation,tableKey,tableSelection} from './tree-table-interaction';
 import {registerSqlCompletion} from './completion';
 import {SqlContexts,type SqlBinding} from './sql-context';
-import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel,sqlSelection} from './schema-switcher';
+import {SchemaCache,SqlHeaderCodeLensProvider,formatResultSourceLabel,pickSchemaQuickPick,schemaStatusLabel} from './schema-switcher';
+import {StatementCodeLenses,lensBindingKey,matchesStatement,type StatementLensTarget,type StatementSpan} from './statement-lens';
 import {ConsolesTreeProvider,type ConsoleNode} from './consoles-view';
 import {isObjectDocument,openObjectDocument,schemaObjectNodes,tableObjectNodes,type ObjectNode} from './objects';
 import {ResultWorkbench} from './results';
@@ -85,11 +86,21 @@ export function activate(context:vscode.ExtensionContext) {
   bar.command='vscode-db.bindConnection';
   const schemaBar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,40);
   schemaBar.command='vscode-db.switchSchema';
-  let hadSelection=vscode.window.activeTextEditor?.selection.isEmpty===false;
+  const statementLenses=new StatementCodeLenses({
+    context:document=>{
+      if(!vscode.workspace.isTrusted||!settings().get<boolean>('showStatementCodeLens',true))return;
+      const binding=sql.get(document),db=sidecar;
+      const source=binding&&known.get(binding.sourceId);
+      if(!binding||!source||!workspace.visible(source.id)||!db?.running)return;
+      const key=lensBindingKey(binding);
+      return {key:JSON.stringify([key,source.driver,db.revision]),binding:key,parse:text=>db.previewStatements(source.id,text)};
+    },
+    changed:()=>codeLens.refresh()
+  });
   const codeLens=new SqlHeaderCodeLensProvider({
-    selectionEnabled:()=>settings().get<boolean>('showSelectionCodeLens',true),
     isEnabled:()=>settings().get<boolean>('showEditorCodeLens',true),
     isIgnored:document=>isObjectDocument(document),
+    statementLenses:document=>statementLenses.provide(document),
     resolve:document=>{
       const binding=sql.get(document);
       if(!binding)return {kind:'unbound'};
@@ -106,7 +117,7 @@ export function activate(context:vscode.ExtensionContext) {
     }
   });
   context.subscriptions.push(
-    refresh,log,bar,schemaBar,codeLens,
+    refresh,log,bar,schemaBar,codeLens,statementLenses,
     vscode.languages.registerCodeLensProvider({language:'sql'},codeLens),
     sql.onDidChange(()=>{updateBar();codeLens.refresh();}),
     {dispose:()=>{activeQuery?.abort();sidecar?.dispose();}}
@@ -1450,21 +1461,51 @@ export function activate(context:vscode.ExtensionContext) {
     void vscode.window.showInformationMessage(`VS Code DB: Cleared query history for ${source.name}.`);
   });
 
-  // --- Explain Plan ---
-  register('explainPlan',async()=>{
-    if(activeQuery)throw new Error('A query is already running in this window.');
+  const staleStatement=()=>new Error('The SQL statement or its connection changed. Use the refreshed CodeLens.');
+  const editorSqlInput=(lens?:StatementLensTarget)=>{
     const editor=vscode.window.activeTextEditor;
     if(!editor||isObjectDocument(editor.document))throw new Error('Open an editable SQL editor first.');
     const {document,selection}=editor;
-    const text=document.getText(),from=document.offsetAt(selection.start),to=document.offsetAt(selection.end);
+    const text=document.getText();
+    if(!lens)return {document,text,from:document.offsetAt(selection.start),to:document.offsetAt(selection.end)};
+    const binding=sql.get(document);
+    if(document.languageId!=='sql'||document.uri.toString()!==lens.uri||document.version!==lens.version||
+      !binding||lensBindingKey(binding)!==lens.binding||!Number.isInteger(lens.from)||!Number.isInteger(lens.to)||
+      lens.from<0||lens.to<=lens.from||lens.to>text.length)throw staleStatement();
+    return {document,text,from:lens.from,to:lens.to};
+  };
+  const fixedTarget=async(document:vscode.TextDocument,lens:StatementLensTarget):Promise<SqlTarget>=>{
+    const sources=await syncSources();
+    editorSqlInput(lens);
+    const binding=sql.get(document)!;
+    const source=sources.find(item=>item.id===binding.sourceId);
+    if(!source)throw staleStatement();
+    return {binding,source};
+  };
+  const checkFixedStatement=(text:string,stmts:readonly StatementSpan[],lens:StatementLensTarget)=>{
+    editorSqlInput(lens);
+    if(stmts.length!==1||!matchesStatement(text,stmts[0],lens))throw staleStatement();
+  };
+  const registerFixed=(command:string,action:(target:StatementLensTarget)=>Promise<void>)=>{
+    context.subscriptions.push(vscode.commands.registerCommand(command,async (target?:StatementLensTarget)=>{
+      try{if(!target)throw staleStatement();await action(target);}catch(error){report(error);}
+    }));
+  };
+  // --- Explain Plan ---
+  const explainPlan=async(lens?:StatementLensTarget)=>{
+    if(activeQuery)throw new Error('A query is already running in this window.');
+    const {document,text,from,to}=editorSqlInput(lens);
     const abort=new AbortController();
     activeQuery=abort;
     try{
-      const target=await pickTarget(document);if(!target||abort.signal.aborted)return;
+      const target=lens?await fixedTarget(document,lens):await pickTarget(document);if(!target||abort.signal.aborted)return;
       const {source,binding}=target;
       const db=engine(),tx=validManual(txKey(source,binding),db);
-      await connect(source,db);
       const stmts=await db.statements(source.id,text,from,to);
+      if(lens)checkFixedStatement(text,stmts,lens);
+      if(abort.signal.aborted)return;
+      await connect(source,db);
+      if(lens)editorSqlInput(lens);
       if(!stmts.length){void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');return;}
       const stmt=stmts[0].text;
       const nodes=await vscode.window.withProgress({
@@ -1482,19 +1523,19 @@ export function activate(context:vscode.ExtensionContext) {
       log.info(source.name,`Explain plan returned ${nodes.length} node(s).`);
       showExplainPlan(context,{source:formatResultSourceLabel(source,binding.schema),sql:stmt,nodes});
     }finally{activeQuery=undefined;updateBar();}
-  });
+  };
+  register('explainPlan',()=>explainPlan());
+  registerFixed('vscode-db.explainStatementLens',explainPlan);
 
   // --- Query Execution (with Parameter Prompting & Unsafe Guard) ---
-  register('query',async()=>{
+  const runQuery=async(lens?:StatementLensTarget)=>{
     if(activeQuery)throw new Error('A query is already running in this window.');
-    const editor=vscode.window.activeTextEditor;
-    if(!editor||isObjectDocument(editor.document))throw new Error('Open an editable SQL editor first.');
-    const {document,selection}=editor;
-    let text=document.getText(),from=document.offsetAt(selection.start),to=document.offsetAt(selection.end);
+    const input=editorSqlInput(lens),{document}=input;
+    let {text,from,to}=input;
     const abort=new AbortController();
     activeQuery=abort;
     try {
-      const target=await pickTarget(document);if(!target||abort.signal.aborted)return;
+      const target=lens?await fixedTarget(document,lens):await pickTarget(document);if(!target||abort.signal.aborted)return;
       const {source,binding}=target;
       const db=engine(),tx=validManual(txKey(source,binding),db);
       const maxRows=settings().get<number>('maxRows',200);
@@ -1503,7 +1544,8 @@ export function activate(context:vscode.ExtensionContext) {
       const queryOptions={id:source.id,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined,capture};
 
       // Inspect statements in range for parameters & unsafe DML/DDL checks
-      const previewStmts=await db.statements(source.id,text,from,to).catch(()=>[]);
+      const previewStmts=await db.statements(source.id,text,from,to).catch(error=>{if(lens)throw error;return [];});
+      if(lens)checkFixedStatement(text,previewStmts,lens);
       if(previewStmts.length){
         const sliceText=previewStmts.map(s=>s.text).join(';\n');
         // 1. Query parameters (:param / ${param})
@@ -1523,6 +1565,7 @@ export function activate(context:vscode.ExtensionContext) {
             }
             text=substituteSqlParameters(sliceText,values,source.driver);
             from=0;to=text.length;
+            if(lens&&(await db.statements(source.id,text,from,to)).length!==1)throw staleStatement();
           }
         }
         // 2. Unsafe statement guard (writable connections)
@@ -1544,8 +1587,10 @@ export function activate(context:vscode.ExtensionContext) {
         const cancel=token.onCancellationRequested(()=>abort.abort());
         if(token.isCancellationRequested)abort.abort();
         try {
+          if(lens)editorSqlInput(lens);
           if(!abort.signal.aborted)await connect(source,db);
           if(abort.signal.aborted)return [];
+          if(lens)editorSqlInput(lens);
           if(tx)validManual(txKey(source,binding),db);
           return await db.query({
             ...queryOptions,text,from,to,maxStatements:settings().get<number>('maxStatements',500)
@@ -1584,7 +1629,9 @@ export function activate(context:vscode.ExtensionContext) {
       }
       else void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');
     } finally {activeQuery=undefined;updateBar();}
-  });
+  };
+  register('query',()=>runQuery());
+  registerFixed('vscode-db.runStatementLens',runQuery);
   register('cancelQuery',()=>activeQuery?.abort());
   const requireTarget=async()=>{
     if(activeQuery)throw new Error('Wait for the current query to finish.');
@@ -1667,26 +1714,11 @@ export function activate(context:vscode.ExtensionContext) {
         const owner=doc.isUntitled?untitledResults.get(doc):doc.uri.toString();
         if(owner)void workbench.follow(owner);
       }
-      hadSelection=Boolean(editor&&!editor.selection.isEmpty);
       updateBar();
       codeLens.refresh();
     }),
-    vscode.window.onDidChangeTextEditorSelection(({textEditor})=>{
-      if(textEditor.document.languageId!=='sql'||textEditor!==vscode.window.activeTextEditor)return;
-      const selected=textEditor.selections.length===1&&!textEditor.selection.isEmpty;
-      if(selected||hadSelection)codeLens.refresh();
-      hadSelection=selected;
-    }),
-    vscode.commands.registerCommand('vscode-db.selectionAction',async(action:string,expected:ReturnType<typeof sqlSelection>)=>{
-      const editor=vscode.window.activeTextEditor;
-      if(!editor||isObjectDocument(editor.document))return;
-      const current=sqlSelection(editor);
-      if(!current||!expected||current.uri!==expected.uri||current.version!==expected.version||
-        current.from!==expected.from||current.to!==expected.to)return;
-      if(action==='copy')return vscode.env.clipboard.writeText(editor.document.getText(editor.selection));
-      if(action==='query'||action==='explainPlan')return vscode.commands.executeCommand(`vscode-db.${action}`);
-    }),
     vscode.workspace.onDidCloseTextDocument(document=>{
+      statementLenses.forget(document);
       const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
       if(document.isUntitled)sql.forgetTemporary(document);
       if(!binding?.console||src?.driver!=='postgres'||!sidecar?.running)return;
@@ -1698,7 +1730,7 @@ export function activate(context:vscode.ExtensionContext) {
       if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
         activeQuery?.abort();sidecar?.dispose();sidecar=undefined;schemaCache.invalidate();sourcesSynced=false;hydrateAttempted=false;refresh.fire(undefined);updateBar();codeLens.refresh();
       }
-      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')||event.affectsConfiguration('vscode-db.showSelectionCodeLens')){
+      if(event.affectsConfiguration('vscode-db.showEditorCodeLens')||event.affectsConfiguration('vscode-db.showStatementCodeLens')){
         codeLens.refresh();
       }
     })

@@ -391,6 +391,12 @@ export class Sidecar {
     await this.start();
     return list(await this.#invoke('db_statements',{id,text,from,to}),statement);
   }
+  /** CodeLens may inspect a saved profile, but never launches a server or connects to a database. */
+  async previewStatements(id:string,text:string) {
+    if(!this.#ready||!this.running)return [];
+    await this.#ready;
+    return list(await this.#send('invoke',{window:'main',cmd:'db_statements',args:{id,text,from:0,to:text.length}},3_000,false),statement);
+  }
   async schemas(id:string) {
     await this.start(); return list(await this.#invoke('db_schemas',{id}),str);
   }

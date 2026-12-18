@@ -96,8 +96,10 @@ VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图�
 | `vscode-db.maxStatements` | `500` | 单次批量执行允许的最大 SQL 语句数（1–5000） |
 | `vscode-db.confirmUnsafeStatements` | `true` | 可写连接执行无 `WHERE` 的 `DELETE` / `UPDATE`、`TRUNCATE`、`DROP` 前二次确认 |
 | `vscode-db.promptParameters` | `true` | 执行含 `:param` 或 `${param}` 的 SQL 时弹窗收集参数 |
-| `vscode-db.showEditorCodeLens` | `true` | 在 SQL 编辑器顶部显示连接、Schema 切换与运行 CodeLens |
-| `vscode-db.showSelectionCodeLens` | `true` | 选中 SQL 时在其上方显示 Run Selection / Explain / Copy 操作栏 |
+| `vscode-db.showEditorCodeLens` | `true` | 显示连接、Schema 切换和 SQL CodeLens |
+| `vscode-db.showStatementCodeLens` | `true` | 在已绑定的 SQL 编辑器中，固定显示语句级 Run / Explain |
+
+给 SQL 编辑器绑定连接后，Run / Explain 会固定在语句首行上方。点击只操作这条语句；打开文件和编辑 SQL 时按连接方言重新分段，拖选、移动光标或复制不会增删行。该解析不建立数据库连接。多条语句起始于同一行、文档超过 100,000 个 UTF-16 单元或超过 80 条语句时，不在对应行（或文档）显示固定按钮；仍可用编辑器工具栏、右键菜单和 Cmd/Ctrl+Enter 执行选区或光标所在语句。
 
 ## 安全与使用说明
 

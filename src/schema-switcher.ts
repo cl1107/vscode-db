@@ -20,8 +20,8 @@ export type SqlHeaderState =
 
 export interface SqlHeaderResolver {
   isEnabled():boolean;
-  selectionEnabled():boolean;
   isIgnored(document:vscode.TextDocument):boolean;
+  statementLenses?(document:vscode.TextDocument):vscode.CodeLens[];
   resolve(document:vscode.TextDocument):SqlHeaderState;
 }
 
@@ -243,18 +243,6 @@ export function pickSchemaQuickPick(input:{
   });
 }
 
-export function sqlSelection(editor:vscode.TextEditor){
-  const {document,selection,selections}=editor;
-  if(document.languageId!=='sql'||selections.length!==1||selection.isEmpty)return;
-  if(!document.getText(selection).trim())return;
-  return {
-    uri:document.uri.toString(),
-    version:document.version,
-    from:document.offsetAt(selection.start),
-    to:document.offsetAt(selection.end)
-  };
-}
-
 export class SqlHeaderCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
   readonly #emitter=new vscode.EventEmitter<void>();
   readonly onDidChangeCodeLenses=this.#emitter.event;
@@ -267,27 +255,12 @@ export class SqlHeaderCodeLensProvider implements vscode.CodeLensProvider, vscod
 
   provideCodeLenses(document:vscode.TextDocument):vscode.CodeLens[] {
     if(this.resolver.isIgnored(document))return [];
-    const header=this.resolver.isEnabled()?this.#header(document):[];
-    const editor=vscode.window.activeTextEditor;
-    if(!this.resolver.selectionEnabled()||editor?.document!==document)return header;
-    const selection=sqlSelection(editor);
-    if(!selection)return header;
-
-    const line=editor.selection.start.line;
-    const range=new vscode.Range(line,0,line,0);
-    const actions=[
-      {action:'query',title:'$(play) Run Selection',tooltip:'Run selected SQL'},
-      {action:'explainPlan',title:'$(list-tree) Explain',tooltip:'Explain the first selected statement'},
-      {action:'copy',title:'$(copy) Copy',tooltip:'Copy selected SQL'}
-    ];
-    const lenses=actions.map(({action,title,tooltip})=>new vscode.CodeLens(range,{
-      command:'vscode-db.selectionAction',title,tooltip,arguments:[action,selection]
-    }));
-    const visibleHeader=line===0?header.filter(lens=>lens.command?.command!=='vscode-db.query'):header;
-    return [...visibleHeader,...lenses];
+    if(!this.resolver.isEnabled())return [];
+    const statements=this.resolver.statementLenses?.(document)??[];
+    return [...this.#header(document,statements.some(lens=>lens.range.start.line===0)),...statements];
   }
 
-  #header(document:vscode.TextDocument):vscode.CodeLens[] {
+  #header(document:vscode.TextDocument,hasFirstStatement:boolean):vscode.CodeLens[] {
     const top=new vscode.Range(0,0,0,0);
     const state=this.resolver.resolve(document);
     switch(state.kind){
@@ -333,11 +306,11 @@ export class SqlHeaderCodeLensProvider implements vscode.CodeLensProvider, vscod
             tooltip:'Switch active schema for this SQL editor',
             command:'vscode-db.switchSchema'
           }),
-          new vscode.CodeLens(top,{
+          ...(hasFirstStatement?[]:[new vscode.CodeLens(top,{
             title:'$(play) Run',
             tooltip:'Run selected or current SQL statement',
             command:'vscode-db.query'
-          })
+          })])
         ];
       default:{
         const _exhaustive:never=state;

@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
-  "version": "0.5.2",
+  "version": "0.5.4",
   "publisher": "cl1107",
   "private": true,
   "engines": {
@@ -903,13 +903,19 @@
         },
         "vscode-db.showSelectionCodeLens": {
           "type": "boolean",
-          "default": true,
-          "description": "Show Run Selection, Explain and Copy above selected SQL."
+          "default": false,
+          "description": "Legacy selection toolbar (no longer used).",
+          "deprecationMessage": "SQL selection no longer inserts CodeLens. Use Run/Explain from the SQL editor toolbar or context menu, and standard Copy."
         },
         "vscode-db.showEditorCodeLens": {
           "type": "boolean",
           "default": true,
-          "description": "Show a clickable connection and schema header bar (CodeLens) at the top of SQL editors."
+          "description": "Show the SQL editor connection header and any enabled statement CodeLens actions."
+        },
+        "vscode-db.showStatementCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show fixed Run / Explain actions on statement start lines in bound SQL editors. Text selection never changes these actions."
         },
         "vscode-db.agent.enabled": {
           "type": "boolean",
