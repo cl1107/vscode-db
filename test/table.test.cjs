@@ -91,5 +91,8 @@ test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edi
     assert.equal(await db.tableCommand('db_apply_edits',{...target,edits:staged}),2);
     assert.deepEqual((await get(0)).rows,[['42','new row']]);
     assert.deepEqual((await get(1)).rows,[['1','first']]);
-  }finally{db.dispose();await new Promise(r=>setTimeout(r,100));await rm(folder,{recursive:true,force:true});}
+  }finally{
+    await db.stop();
+    await rm(folder,{recursive:true,force:true});
+  }
 });

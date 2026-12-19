@@ -1,8 +1,12 @@
-import {createHash} from 'node:crypto';
+import {createHash, createHmac, randomBytes, timingSafeEqual} from 'node:crypto';
 import {constants, type Stats} from 'node:fs';
 import {lstat, mkdir, open, readdir, realpath, stat} from 'node:fs/promises';
 import {createConnection, type Socket} from 'node:net';
-import {join} from 'node:path';
+import {userInfo} from 'node:os';
+import {basename, join} from 'node:path';
+
+const windows=process.platform==='win32';
+export const agentSupported=['darwin','linux','win32'].includes(process.platform);
 
 export class AgentError extends Error {
   constructor(readonly code:string, message:string) { super(message); }
@@ -31,8 +35,15 @@ export async function workspaceKey(workspace:string) {
 // Never discover endpoints from a checkout, environment variable or network address.
 // The trust boundary is the OS user: other processes running as this user can read the token.
 export async function runtimeDirectory(create=false) {
-  if(!['darwin','linux'].includes(process.platform)||!process.getuid)
-    throw new AgentError('UNSUPPORTED','Agent access requires macOS or Linux.');
+  if(windows) {
+    // Use the OS profile and its inherited user ACL, never a checkout or a shared TEMP.
+    const dir=join(userInfo().homedir,'AppData','Local','vscode-db-agent');
+    if(create)await mkdir(dir,{recursive:true});
+    if(!(await lstat(dir)).isDirectory()||(await realpath(dir)).toLowerCase()!==dir.toLowerCase())throw unsafe();
+    return dir;
+  }
+  if(!agentSupported||!process.getuid)
+    throw new AgentError('UNSUPPORTED','Agent access requires Windows, macOS or Linux.');
   const uid=process.getuid();
   const tmp=await stat('/tmp');
   if((tmp.uid!==0&&tmp.uid!==uid)||((tmp.mode&0o022)&&!(tmp.mode&0o1000)))throw unsafe();
@@ -47,7 +58,28 @@ export async function runtimeDirectory(create=false) {
 }
 
 function privateEntry(info:Stats) {
-  return info.uid===process.getuid!()&&info.nlink===1&&(info.mode&0o777)===0o600;
+  return info.nlink===1&&(windows||(info.uid===process.getuid!()&&(info.mode&0o777)===0o600));
+}
+
+export function endpointPath(base:string) {
+  return windows ? `\\\\.\\pipe\\vscode-db-${basename(base)}` : base+'.sock';
+}
+
+// Windows pipe names are visible system-wide and can be reused after a crash.
+// Authenticate the listener before disclosing the token or any SQL to it.
+export async function provePipeIdentity(socket:Socket,token:Buffer) {
+  const {nonce}=await readFrame(socket,128);
+  if(typeof nonce!=='string'||!/^[a-f0-9]{64}$/.test(nonce))throw invalid();
+  socket.write(frame({proof:createHmac('sha256',token).update(nonce).digest('hex')},128));
+}
+
+async function verifyPipeIdentity(socket:Socket,token:string) {
+  const nonce=randomBytes(32).toString('hex');
+  socket.write(frame({nonce},128));
+  const {proof}=await readFrame(socket,128);
+  const expected=createHmac('sha256',Buffer.from(token,'hex')).update(nonce).digest();
+  if(typeof proof!=='string'||!/^[a-f0-9]{64}$/.test(proof)||!timingSafeEqual(Buffer.from(proof,'hex'),expected))
+    throw unsafe();
 }
 
 // Only probe if a crash may have left a second endpoint. Never send a request
@@ -73,12 +105,14 @@ async function discover(key:string) {
   for(const name of names) {
     if(Date.now()>deadline)throw unavailable();
     const base=join(dir,name.slice(0,-6));
-    const path=base+'.sock';
-    const info=await lstat(path).catch((error:NodeJS.ErrnoException)=>{
-      if(error.code!=='ENOENT')throw unsafe();
-    });
-    if(!info)continue;
-    if(!info.isSocket()||!privateEntry(info))throw unsafe();
+    const path=endpointPath(base);
+    if(!windows) {
+      const info=await lstat(path).catch((error:NodeJS.ErrnoException)=>{
+        if(error.code!=='ENOENT')throw unsafe();
+      });
+      if(!info)continue;
+      if(!info.isSocket()||!privateEntry(info))throw unsafe();
+    }
     if(names.length>1&&!await listening(path))continue;
     if(found)throw new AgentError('AMBIGUOUS','Multiple VS Code windows serve this workspace. Enable only one.');
     found=base;
@@ -92,7 +126,7 @@ async function discover(key:string) {
     if(!info.isFile()||!privateEntry(info)||info.size!==32)throw unsafe();
     const bytes=Buffer.alloc(32);
     if((await file.read(bytes)).bytesRead!==bytes.length)throw unsafe();
-    return {path:found+'.sock',token:bytes.toString('hex')};
+    return {path:endpointPath(found),token:bytes.toString('hex')};
   } finally { await file.close(); }
 }
 
@@ -141,13 +175,18 @@ export async function callGateway(workspace:string,method:string,params:Record<s
   const socket=createConnection(path);
   socket.on('error',()=>socket.destroy());
   const potentialWrite=method==='query'&&params.mode==='write';
-  let timedOut=false, connected=false, validResponse=false;
-  socket.once('connect',()=>{connected=true;});
+  let timedOut=false, dispatched=false, validResponse=false;
+  if(!windows)socket.once('connect',()=>{dispatched=true;});
   const timer=setTimeout(()=>{timedOut=true;socket.destroy();},
     (method==='query'?queryTimeoutMs:timeoutMs)+1000);
   const abort=()=>{socket.destroy();};
   signal?.addEventListener('abort',abort,{once:true});
   try {
+    if(windows) {
+      await verifyPipeIdentity(socket,token);
+      if(signal?.aborted)throw cancelled();
+      dispatched=true;
+    }
     socket.write(message);
     const response=await readFrame(socket,responseLimit);
     if(response.ok===true&&Object.hasOwn(response,'result')){validResponse=true;return response.result;}
@@ -157,7 +196,7 @@ export async function callGateway(workspace:string,method:string,params:Record<s
     }
     throw invalid();
   } catch(error) {
-    if(potentialWrite&&connected&&!validResponse)throw outcomeUnknown();
+    if(potentialWrite&&dispatched&&!validResponse)throw outcomeUnknown();
     if(signal?.aborted&&!validResponse)throw cancelled();
     if(timedOut)throw new AgentError('TIMEOUT','Agent request timed out.');
     if(error instanceof AgentError)throw error;

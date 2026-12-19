@@ -922,7 +922,7 @@
           "default": false,
           "scope": "machine",
           "restricted": true,
-          "description": "Enable the local Agent Gateway for trusted single-folder macOS/Linux windows. Metadata and SQL require separate per-workspace permissions; each SQL execution also requires confirmation."
+          "description": "Enable the local Agent Gateway for trusted single-folder workspaces on Windows, macOS and Linux. Metadata and SQL require separate per-workspace permissions; each SQL execution also requires confirmation."
         }
       }
     },
@@ -943,14 +943,14 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "build:server": "bash scripts/build-server.sh",
+    "build:server": "node scripts/server.mjs build",
     "build:all": "npm run build && npm run build:server",
     "check": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.cjs",
-    "test:server": "bash -c 'DOTNET=\"${DOTNET_BIN:-$([ -x \"$HOME/.dotnet/dotnet\" ] && echo \"$HOME/.dotnet/dotnet\" || echo dotnet)}\"; \"$DOTNET\" test server/tests/VsCodeDb.Server.Tests/VsCodeDb.Server.Tests.csproj -c Release'",
+    "test:server": "node scripts/server.mjs test",
     "test:host": "npm run build && node test/host-runner.cjs",
     "bench:server": "npm run build && node scripts/bench-server.mjs",
-    "package": "bash scripts/package-vsix.sh"
+    "package": "node scripts/server.mjs package"
   },
   "dependencies": {
     "react": "19.3.1",

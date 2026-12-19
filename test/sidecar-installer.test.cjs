@@ -183,7 +183,7 @@ test('downloadSidecar verifies SHA-256, extracts gzip, sets executable mode, and
     const payload = Buffer.from('#!/bin/sh\necho vscode-db-server-1.0.0\n', 'utf8');
     const archive = gzipSync(payload);
     const sha = createHash('sha256').update(archive).digest('hex');
-    const target = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '0.1.57'});
+    const target = resolvePlatformTarget({version: '0.1.57'});
     assert.equal(target.supported, true);
 
     const baseUrl = 'https://mirror.example.com/vscode-db';
@@ -208,7 +208,8 @@ test('downloadSidecar verifies SHA-256, extracts gzip, sets executable mode, and
     assert.equal(installed, targetPath);
     assert.deepEqual(await readFile(targetPath), payload);
     const info = await stat(targetPath);
-    assert.equal(info.mode & 0o111, 0o111);
+    if (process.platform === 'win32') assert.equal(target.binaryName, 'vscode-db-server.exe');
+    else assert.equal(info.mode & 0o111, 0o111);
     assert.ok(phases.includes('checksum'));
     assert.ok(phases.includes('downloading'));
     assert.ok(phases.includes('verifying'));
@@ -216,15 +217,13 @@ test('downloadSidecar verifies SHA-256, extracts gzip, sets executable mode, and
 
     // Temp directory cleaned up
     const entries = await readdir(join(targetPath, '..'));
-    assert.deepEqual(entries, ['vscode-db-server']);
+    assert.deepEqual(entries, [target.binaryName]);
 
     // Subsequent lookup finds the downloaded binary
     const resolved = await findExistingSidecar({
       version: '0.1.57',
       storageDir,
-      homeDir: join(dir, 'empty-home'),
-      platform: 'darwin',
-      arch: 'arm64'
+      homeDir: join(dir, 'empty-home')
     });
     assert.deepEqual(resolved, {kind: 'found', path: targetPath, source: 'storage'});
   });

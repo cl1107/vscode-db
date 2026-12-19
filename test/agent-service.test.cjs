@@ -4,8 +4,7 @@ const {buildSync}=require('esbuild');
 
 const script=buildSync({
   stdin:{contents:"export * from './src/agent/host'; export {workspaceKey} from './src/agent/protocol';",resolveDir:process.cwd()},
-  // Simulate a supported extension host on all unit-test platforms.
-  platform:'node',define:{'process.platform':'"linux"'},bundle:true,write:false,external:['vscode','./gateway']
+  platform:'node',bundle:true,write:false,external:['vscode','./gateway']
 }).outputFiles[0].text;
 
 async function fixture(approve=true){

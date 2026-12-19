@@ -175,7 +175,7 @@ exports.run=async()=>{
     assert.ok(rebound.console,'Rebinding a detached console must retain independent PostgreSQL transactions');
     console.log('Extension Development Host: connection editor, bound SQL console, metadata completion, SQL result, table Webview and DDL passed.');
   }finally{
-    db?.dispose();
+    await db?.stop();
     await rm(dir,{recursive:true,force:true});
   }
 };

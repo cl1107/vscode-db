@@ -250,6 +250,7 @@ export class Sidecar {
     if (generation!==this.#generation) throw new Error('Database server startup was stopped.');
 
     const child=spawn(binary,['--stdio'],{
+      windowsHide:true,
       stdio:['pipe','pipe','ignore'],
       cwd:canonicalStorage,
       env:{

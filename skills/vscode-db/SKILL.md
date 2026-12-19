@@ -5,7 +5,7 @@ description: 在可信的本机 VS Code 工作区，通过 VS Code DB 的已授�
 
 ## 先确认目标
 
-使用扩展安装的 `$HOME/.local/bin/vscode-db`，不要运行项目目录里的同名程序。在当前 VS Code 打开的**单文件夹根目录**执行，或每条命令指定 `--workspace "/绝对路径"`。已有等价 MCP 工具时，可使用 `db_status`、`db_context` 等 `db_<命令>` 工具；不传工作区。
+使用扩展安装的 `$HOME/.local/bin/vscode-db`，Windows PowerShell 7 使用 `node "$env:USERPROFILE\AppData\Local\vscode-db\bin\vscode-db.cjs"`，不要运行项目目录里的同名程序。在当前 VS Code 打开的**单文件夹根目录**执行，或每条命令指定 `--workspace "/绝对路径"`。已有等价 MCP 工具时，可使用 `db_status`、`db_context` 等 `db_<命令>` 工具；不传工作区。
 
 ```sh
 db="$HOME/.local/bin/vscode-db"
@@ -43,7 +43,7 @@ printf '%s\n' "$sql" | "$db" query --connection "$id" --sql-stdin --limit 20
 ## 拒绝或失败
 
 - 命令不存在：请用户在 VS Code 运行 **VS Code DB: Install Agent CLI**（Node.js 20+）。
-- `UNAVAILABLE` / `AMBIGUOUS`：确认本机 macOS/Linux、工作区根目录与唯一窗口，提醒用户检查 `vscode-db.agent.enabled`。不要替用户开启信任或授权。
+- `UNAVAILABLE` / `AMBIGUOUS`：确认本机 Windows/macOS/Linux、工作区根目录与唯一窗口，提醒用户检查 `vscode-db.agent.enabled`。不要替用户开启信任或授权。
 - 无可用连接或 `NOT_ALLOWED`：请用户检查工作区关联及 **VS Code DB: Manage Agent Connections**（元数据）或 **VS Code DB: Manage Agent SQL Permissions**（执行 SQL）授权。不要读取凭据或网关文件。
 - `NOT_CONNECTED` / `BUSY`：解释当前状态，让用户确认后决定是否再提交。不要自动重连、提交或回滚 GUI 会话。
 - `SQL_UNAVAILABLE`：当前连接或驱动不支持所需隔离模式，停在元数据或 SQL 草稿；不要通过其他接口绕过。

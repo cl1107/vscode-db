@@ -23,7 +23,7 @@ new Function('require','exports','module',compiled)(require,testModule.exports,t
 const {startGateway,workspaceKey,agentService,grantFor}=testModule.exports;
 
 test('packaged CLI and MCP go through the same policy and socket', {
-  skip:!['linux','darwin'].includes(process.platform),
+  skip:!['linux','darwin','win32'].includes(process.platform),
   timeout:40_000,
 },async t=>{
   const root=await mkdtemp(join(tmpdir(),'vscdb-preview-'));
@@ -115,7 +115,7 @@ test('agent catalog reads a disposable SQLite fixture through the real pinned Si
     assert.deepEqual(result.columns.map(c=>c.name),['id','name']);
     assert.doesNotMatch(JSON.stringify(result),/private-default/);
   }finally{
-    engine.dispose();
+    await engine.stop();
     await rm(root,{recursive:true,force:true});
   }
 });

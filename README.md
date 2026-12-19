@@ -49,6 +49,7 @@
 ### 1. 安装扩展
 
 - **VSIX 安装**：通过 VS Code 命令面板执行 **Extensions: Install from VSIX…** 安装构建好的 `.vsix` 包。
+- **Windows**：在 **帮助 → 关于** 查看 VS Code 架构，选择 `win32-x64.vsix` 或 `win32-arm64.vsix` 结尾的安装包。包中已包含自带 .NET 运行时的 `vscode-db-server.exe`。
 - **源码运行**：克隆仓库后执行依赖安装与构建（见下方[本地开发与验证](#本地开发与验证)），在 VS Code 中按 **F5** 启动扩展开发宿主。
 
 ### 2. 获取或构建数据库服务 (`vscode-db-server`)
@@ -111,7 +112,7 @@
 
 ## 本地开发与验证
 
-开发与打包需要 **Node.js 22+** 与 **.NET 11 SDK**。
+开发与打包需要 **Node.js 22+** 与 **.NET 11 SDK**。以下 npm 命令可直接在 Windows PowerShell 7、macOS 和 Linux 下运行。可通过 `DOTNET_BIN` 指定 SDK 的 `dotnet` 可执行文件路径。
 
 ```sh
 npm ci
@@ -122,7 +123,17 @@ npm run test:server      # 运行 .NET 11 服务端单元测试
 npm run package          # 打包 .vsix
 ```
 
-运行测试：
+`npm run package` 默认构建本机架构。使用 `npm run package -- win-x64` 或 `npm run package -- win-arm64` 指定 Windows 目标，生成的 VSIX 位于 `artifacts/`。
+
+运行集成测试和 VS Code 宿主测试时，请先将 `sqlite3` 命令行工具加入 `PATH`。Windows 下执行完 `npm run build:server` 后，可在 PowerShell 7 中运行以下命令（ARM64 将 `windows-x86_64` 换成 `windows-aarch64`）。
+
+```powershell
+$env:VSCODE_DB_SERVER_BINARY = (Resolve-Path .\bin\v1.0.0\windows-x86_64\vscode-db-server.exe).Path
+npm test
+npm run test:host
+```
+
+macOS / Linux：
 
 ```sh
 npm test

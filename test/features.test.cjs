@@ -334,7 +334,7 @@ test('workspace sidecars share sources and folders but clear history independent
     assert.equal((await b.history(id))[0].text,'SELECT 1');
     assert.deepEqual(await global.history(id),[]);
   }finally{
-    for(const db of [global,a,b])db.dispose();
+    await Promise.all([global.stop(),a.stop(),b.stop()]);
     await rm(storage,{recursive:true,force:true});
   }
 });

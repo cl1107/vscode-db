@@ -2,7 +2,7 @@ import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {chmodSync, unlinkSync, writeFileSync} from 'node:fs';
 import {createServer, type Socket} from 'node:net';
 import {join} from 'node:path';
-import {AgentError, frame, isObject, readFrame, requestLimit, responseLimit, runtimeDirectory, timeoutMs, queryTimeoutMs, outcomeUnknown, workspaceKey} from './protocol';
+import {AgentError, endpointPath, frame, isObject, provePipeIdentity, readFrame, requestLimit, responseLimit, runtimeDirectory, timeoutMs, queryTimeoutMs, outcomeUnknown, workspaceKey} from './protocol';
 
 type Handler=(method:string,params:Record<string,unknown>,signal:AbortSignal,workspaceKey:string)=>Promise<unknown>;
 
@@ -16,11 +16,13 @@ export async function startGateway(workspace:string,handle:Handler) {
   const dir=await runtimeDirectory(true);
   const key=await workspaceKey(workspace);
   const base=join(dir,key.slice(0,32)+'-'+randomBytes(12).toString('hex'));
+  const path=endpointPath(base);
   const token=randomBytes(32);
   const clients=new Map<Socket,AbortController>();
   let active=0, disposed=false, published=false;
 
   async function serve(socket:Socket,signal:AbortSignal,setDeadline:(sql:boolean,write:boolean)=>void) {
+    if(process.platform==='win32')await provePipeIdentity(socket,token);
     const request=await readFrame(socket,requestLimit);
     const {v,key:requestedKey,token:secret,method,params}=request;
     if(v!==1||requestedKey!==key||typeof secret!=='string'||!/^[a-f0-9]{64}$/.test(secret)||
@@ -82,14 +84,14 @@ export async function startGateway(workspace:string,handle:Handler) {
   try {
     await new Promise<void>((resolve,reject)=>{
       server.once('error',reject);
-      server.listen(base+'.sock',()=>{
+      server.listen(path,()=>{
         server.off('error',reject);
         server.on('error',dispose);
         resolve();
       });
     });
     // Last step publishes discovery; the parent directory is private from creation.
-    chmodSync(base+'.sock',0o600);
+    if(process.platform!=='win32')chmodSync(path,0o600);
     writeFileSync(base+'.token',token,{mode:0o600,flag:'wx'});
     published=true;
     return {dispose};

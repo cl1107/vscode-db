@@ -4,6 +4,7 @@ const {join}=require('node:path');
 
 // Probe separately so a regression in gateway startup never causes a skip.
 async function canListen(t) {
+  if(process.platform==='win32')return true;
   if(!['darwin','linux'].includes(process.platform)) {
     t.skip('Unix sockets require macOS or Linux');
     return false;

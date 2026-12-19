@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import {startGateway} from './gateway';
-import {AgentError,workspaceKey} from './protocol';
+import {AgentError,agentSupported,workspaceKey} from './protocol';
 import {agentService,eligible,eligibleForSql,grantFor,type AgentHost,type AgentSqlExecutor,type AgentSqlGrant,type Grant} from './service';
 import {driverLabels,type Source} from '../sidecar';
 
@@ -10,7 +10,7 @@ const setting='vscode-db.agent.enabled';
 
 function localRoot() {
   const folders=vscode.workspace.workspaceFolders;
-  if(!vscode.workspace.isTrusted||vscode.env.remoteName||!['linux','darwin'].includes(process.platform)||
+  if(!vscode.workspace.isTrusted||vscode.env.remoteName||!agentSupported||
      folders?.length!==1||folders[0].uri.scheme!=='file')return;
   return folders[0].uri.fsPath;
 }
@@ -102,7 +102,7 @@ ${request.sql}`;
     },
     async manageSql(){
       const folder=root();
-      if(!folder)throw new Error('Enable Agent access in User settings and open a single trusted local folder on macOS or Linux.');
+      if(!folder)throw new Error('Enable Agent access in User settings and open a single trusted local folder.');
       const revision=sqlGrantsRevision;
       const key=await workspaceKey(folder);
       const profiles=(await options.loadProfiles()).filter(s=>eligibleForSql(s,options.workspace));
@@ -141,7 +141,7 @@ ${request.sql}`;
     },
     async manage(){
       const folder=localRoot();
-      if(!folder||!context.storageUri)throw new Error('Open a single trusted local workspace folder on macOS or Linux to manage Agent access.');
+      if(!folder||!context.storageUri)throw new Error('Open a single trusted local workspace folder to manage Agent access.');
       if(!enabled()){
         const action=await vscode.window.showInformationMessage('Agent access is off. Enable vscode-db.agent.enabled in User settings, then manage connections here.','Open Settings');
         if(action)await vscode.commands.executeCommand('workbench.action.openSettings',setting);

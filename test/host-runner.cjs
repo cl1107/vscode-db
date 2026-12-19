@@ -18,5 +18,5 @@ const {tmpdir}=require('node:os');
       launchArgs:[workspace,'--disable-extensions','--skip-welcome','--skip-release-notes','--disable-workspace-trust','--user-data-dir',dir,'--extensions-dir',join(dir,'extensions')],
       extensionTestsEnv
     });
-  }finally{await rm(dir,{recursive:true,force:true});}
+  }finally{await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:150});}
 })().catch(e=>{console.error(e);process.exitCode=1;});

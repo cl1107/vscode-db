@@ -61,8 +61,7 @@ test('native .NET 11 server: save, connect, browse, query, limit, read-only, res
     const stored=await readFile(join(dir,'state','server-state','data-sources.json'),'utf8').catch(()=> '');
     assert.ok(!stored.includes('Fixture'));
   }finally{
-    engine.dispose();
-    await new Promise(r=>setTimeout(r,100));
+    await engine.stop();
     await rm(dir,{recursive:true,force:true});
   }
 });
@@ -99,8 +98,7 @@ test('native .NET 11 server: SQLite manual transactions commit and roll back; ca
     assert.equal(engine.running,true);
     assert.deepEqual((await query('SELECT 1;'))[0].grid.rows,[['1']]);
   }finally{
-    engine.dispose();
-    await new Promise(r=>setTimeout(r,100));
+    await engine.stop();
     await rm(dir,{recursive:true,force:true});
   }
 });
@@ -124,8 +122,7 @@ test('disposable MySQL: validates credentials, browses metadata, and queries thr
     assert.ok((await engine.tables(source.id,source.database)).some(x=>x.name==='items'));
     assert.deepEqual((await engine.columns(source.id,source.database,'items')).map(x=>x.name),['id','name']);
   }finally{
-    engine.dispose();
-    await new Promise(r=>setTimeout(r,100));
+    await engine.stop();
     await rm(dir,{recursive:true,force:true});
   }
 });
@@ -156,8 +153,7 @@ test('disposable Oracle: service name, ADDRESS_LIST descriptor, TNS alias, query
     assert.ok((await engine.tables(source.id,schema)).some(x=>x.name==='VSCODE_DB_SAMPLE'));
     assert.deepEqual((await engine.columns(source.id,schema,'VSCODE_DB_SAMPLE')).map(x=>x.name),['ID','LABEL']);
   }finally{
-    engine.dispose();
-    await new Promise(r=>setTimeout(r,100));
+    await engine.stop();
     await rm(dir,{recursive:true,force:true});
   }
 });

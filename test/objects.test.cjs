@@ -61,8 +61,7 @@ test('official SQLite object metadata and native trigger definition',{skip:!proc
   await openObjectDocument({subscriptions:[]},engine,tr);
   assert.match(visible,/CREATE TRIGGER tr_child/);
  }finally{
-  engine.dispose();
-  await new Promise(resolve=>setTimeout(resolve,500));
+  await engine.stop();
   await rm(path,{recursive:true,force:true});
  }
 });
