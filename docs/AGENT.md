@@ -1,6 +1,6 @@
 # 用 CLI、Skill 或 MCP 接入 VS Code DB
 
-三个入口共用 VS Code 已保存的数据源配置和现有 OpenIDEA Sidecar 进程。元数据沿用 GUI 已连接的来源；自定义 SQL 使用独立 Agent 会话。不需要启动 DBHub，不用给 Agent 单独保存数据库密码，也不会启动另一份数据库服务。
+三个入口共用 VS Code 已保存的数据源配置和自研 `.NET 11` `vscode-db-server` 进程。元数据沿用 GUI 已连接的来源；自定义 SQL 使用服务端原生的独立 Agent 会话（`db_agent_execute`）。不需要启动 DBHub，不用给 Agent 单独保存数据库密码，也不会启动另一份数据库服务。
 
 ## 启用
 
@@ -60,8 +60,8 @@ Agent 可以使用 [仓库自带的 Skill](../skills/vscode-db/SKILL.md)。它�
 
 ## 预览版边界
 
-- **不共用 GUI 事务。** 执行时同一个 Sidecar 打开独立的临时数据库项目与连接，完成后只释放 Agent 会话；不会提交、回滚或释放 GUI 的事务，也不会添加第二套长期连接配置。授权绑定原始保存的数据源，变更配置须重新批准。数据库账号仍须最小授权。
-- **只读能力与写授权不同。** 不具备可验证只读能力的驱动不会提供 Read 授权；若明确授予 Write，单条查询和写操作都可以执行。最终能力还取决于连接本身和数据库账号权限。
+- **不共用 GUI 事务。** 执行时 `vscode-db-server` 通过原生 `db_agent_execute` 打开一条完全独立的短生命周期数据库连接（只读模式下同时开启数据库/驱动级只读事务），完成后立即释放；不会提交、回滚或释放 GUI 的事务，也不会向磁盘写入临时配置或凭据。授权绑定原始保存的数据源，变更配置须重新批准。数据库账号仍须最小授权。
+- **只读能力与写授权不同。** 具备数据库/驱动端强制只读语义的驱动（SQLite、PostgreSQL、MySQL/MariaDB、Oracle、ClickHouse）支持原生隔离只读会话（Read）；SQL Server 仅支持路由提示（`ApplicationIntent=ReadOnly`），不保证数据库端只读，因此只读模式 fail-closed 拒绝。所有 6 种驱动在非只读配置且明确单独授权后均支持独立可写会话（Write）。最终能力还取决于连接本身和数据库账号权限。
 - **只用本机、同一用户的 Unix socket**，没有 TCP 或公网监听。私有目录、socket 文件权限及令牌用于隔离其他系统用户和错误的连接请求，不能隔离同一操作系统用户下有文件访问权限的程序。工作区选择和允许列表也不是 OS 沙箱。
 - 元数据结果有上限，不导出密码、SSH 配置或 SecretStorage。可在 **Manage Agent Connections** 中撤销授权，或关闭全局设置。退出该 VS Code 窗口会关闭 Gateway。
 - 现有 GUI 查询与事务流程保持不变。此改造不要求另起 DBHub，也不改变 Sidecar 的固定版本。

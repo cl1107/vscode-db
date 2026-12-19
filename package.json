@@ -1,7 +1,7 @@
 {
   "name": "vscode-db",
   "displayName": "VS Code DB",
-  "description": "Query databases in VS Code using the OpenIDEA Rust sidecar",
+  "description": "Query databases in VS Code using the native .NET 11 vscode-db-server engine",
   "version": "0.5.4",
   "publisher": "cl1107",
   "private": true,
@@ -840,21 +840,21 @@
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "description": "Absolute path to the verified openidea-server 0.1.57 executable."
+          "description": "Absolute path to the vscode-db-server 1.0.0 executable."
         },
         "vscode-db.autoDownloadSidecar": {
           "type": "boolean",
           "default": true,
           "scope": "machine",
           "restricted": true,
-          "description": "Automatically download and verify the pinned OpenIDEA sidecar binary on first use when missing."
+          "description": "Automatically download and verify the vscode-db-server binary on first use when missing."
         },
         "vscode-db.downloadMirror": {
           "type": "string",
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "description": "Optional HTTPS mirror base URL (or template containing {url}) for downloading the OpenIDEA sidecar."
+          "description": "Optional HTTPS mirror base URL (or template containing {url}) for downloading the vscode-db-server binary."
         },
         "vscode-db.oracleTnsAdmin": {
           "type": "string",
@@ -943,11 +943,14 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "build:server": "bash scripts/build-server.sh",
+    "build:all": "npm run build && npm run build:server",
     "check": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.cjs",
+    "test:server": "bash -c 'DOTNET=\"${DOTNET_BIN:-$([ -x \"$HOME/.dotnet/dotnet\" ] && echo \"$HOME/.dotnet/dotnet\" || echo dotnet)}\"; \"$DOTNET\" test server/tests/VsCodeDb.Server.Tests/VsCodeDb.Server.Tests.csproj -c Release'",
     "test:host": "npm run build && node test/host-runner.cjs",
-    "sidecar:install": "bash scripts/install-sidecar.sh",
-    "package": "vsce package --no-dependencies --allow-missing-repository"
+    "bench:server": "npm run build && node scripts/bench-server.mjs",
+    "package": "bash scripts/package-vsix.sh"
   },
   "dependencies": {
     "react": "19.3.1",

@@ -25,12 +25,16 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
       - run: npm ci
       - run: npm run check
-      - name: Install pinned OpenIDEA sidecar
+      - run: npm run test:server
+      - name: Build native .NET 11 vscode-db-server
         run: |
-          npm run sidecar:install
-          echo "OPENIDEA_SERVER_BINARY=$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" >> "$GITHUB_ENV"
+          BIN_PATH="$(bash scripts/build-server.sh linux-x64 | tail -n 1)"
+          echo "VSCODE_DB_SERVER_BINARY=$BIN_PATH" >> "$GITHUB_ENV"
       - name: Allow procedure and trigger fixtures on disposable MySQL
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
@@ -42,8 +46,8 @@ jobs:
       - run: npm run package
       - uses: actions/upload-artifact@v4
         with:
-          name: vscode-db-vsix
-          path: '*.vsix'
+          name: vscode-db-vsix-linux-x64
+          path: 'artifacts/*.vsix'
   oracle:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -66,13 +70,16 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
       - run: npm ci
       - name: Test Oracle service name, descriptor and TNS alias
         env:
           VSCODE_DB_FIXTURE_ORACLE_PORT: 33218
           VSCODE_DB_FIXTURE_ORACLE_PASSWORD: Fixture-Oracle-95
         run: |
-          npm run sidecar:install
+          BIN_PATH="$(bash scripts/build-server.sh linux-x64 | tail -n 1)"
           npm run build
-          OPENIDEA_SERVER_BINARY="$HOME/.local/share/vscode-db/v0.1.57/linux-x86_64/openidea-server" \
+          VSCODE_DB_SERVER_BINARY="$BIN_PATH" \
             node --test --test-name-pattern='disposable Oracle' test/sidecar.test.cjs test/objects.test.cjs test/agent-sql-isolation.test.cjs

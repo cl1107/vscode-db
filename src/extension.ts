@@ -126,10 +126,10 @@ export function activate(context:vscode.ExtensionContext) {
   let lastInstallAlertAt=0;
   const downloadWithProgress=async (targetPath:string,target:SupportedPlatformTarget):Promise<string>=>{
     const mirrorBaseUrl=settings().get<string>('downloadMirror')?.trim()||undefined;
-    log.info('Sidecar',`Downloading OpenIDEA sidecar v${VERSION} (${target.os}-${target.arch})${mirrorBaseUrl?` via mirror ${mirrorBaseUrl}`:''}…`);
+    log.info('Server',`Downloading VS Code DB server v${VERSION} (${target.os}-${target.arch})${mirrorBaseUrl?` via mirror ${mirrorBaseUrl}`:''}…`);
     return vscode.window.withProgress({
       location:vscode.ProgressLocation.Notification,
-      title:`VS Code DB: Installing OpenIDEA sidecar v${VERSION}`,
+      title:`VS Code DB: Installing database server v${VERSION}`,
       cancellable:true
     },async (progress,token)=>{
       const controller=new AbortController();
@@ -171,7 +171,7 @@ export function activate(context:vscode.ExtensionContext) {
           signal:controller.signal,
           onProgress:reportProgress
         });
-        log.info('Sidecar',`Installed OpenIDEA sidecar v${VERSION} to ${installed}.`);
+        log.info('Server',`Installed VS Code DB server v${VERSION} to ${installed}.`);
         return installed;
       }finally{
         sub.dispose();
@@ -200,18 +200,25 @@ export function activate(context:vscode.ExtensionContext) {
         case 'unsupported':
           throw new SidecarInstallError('unsupported',resolved.reason);
         case 'missing':{
+          const mirror=settings().get<string>('downloadMirror')?.trim();
+          if(!mirror){
+            throw new SidecarInstallError(
+              'configured-invalid',
+              `Bundled vscode-db-server v${VERSION} (${resolved.target.os}-${resolved.target.arch}) was not found. Install the platform VSIX for ${resolved.target.os}-${resolved.target.arch}, run npm run build:server, or set vscode-db.serverPath / vscode-db.downloadMirror.`
+            );
+          }
           const autoDownload=settings().get<boolean>('autoDownloadSidecar',true);
           if(!autoDownload&&!options?.interactive){
             const pick=await vscode.window.showInformationMessage(
-              `VS Code DB requires OpenIDEA sidecar v${VERSION} (${resolved.target.os}-${resolved.target.arch}). Download it now?`,
+              `VS Code DB requires database server v${VERSION} (${resolved.target.os}-${resolved.target.arch}). Download it from your configured mirror now?`,
               'Download Now','Set Server Path'
             );
             if(pick==='Set Server Path'){
               void vscode.commands.executeCommand('workbench.action.openSettings','vscode-db.serverPath');
-              throw new SidecarInstallError('cancelled','Set VS Code DB: Server Path or enable automatic sidecar download.');
+              throw new SidecarInstallError('cancelled','Set VS Code DB: Server Path or configure a download mirror.');
             }
             if(pick!=='Download Now'){
-              throw new SidecarInstallError('cancelled','Sidecar download was skipped.');
+              throw new SidecarInstallError('cancelled','Database server download was skipped.');
             }
           }
           return downloadWithProgress(resolved.targetPath,resolved.target);
@@ -838,8 +845,8 @@ export function activate(context:vscode.ExtensionContext) {
   // --- Core & Utility commands ---
   register('check',async()=>{
     await engine().start();await syncSources();refresh.fire(undefined);updateBar();
-    log.info('Sidecar',`OpenIDEA ${VERSION} is ready.`);
-    void vscode.window.showInformationMessage(`VS Code DB: OpenIDEA ${VERSION} is ready.`);
+    log.info('Server',`VS Code DB server v${VERSION} is ready.`);
+    void vscode.window.showInformationMessage(`VS Code DB: Database server v${VERSION} is ready.`);
     return true;
   });
   register('installSidecar',async()=>{
@@ -863,7 +870,7 @@ export function activate(context:vscode.ExtensionContext) {
     await syncSources();
     refresh.fire(undefined);
     updateBar();codeLens.refresh();
-    void vscode.window.showInformationMessage(`VS Code DB: OpenIDEA sidecar v${VERSION} installed and ready.`);
+    void vscode.window.showInformationMessage(`VS Code DB: Database server v${VERSION} installed and ready.`);
     return true;
   });
   register('showOutput',()=>log.show(false));
@@ -1682,6 +1689,8 @@ export function activate(context:vscode.ExtensionContext) {
   registerSqlCompletion(context,document=>{
     const binding=sql.get(document),src=binding&&known.get(binding.sourceId);
     return src&&sidecar?.running?{engine:sidecar,source:src,schema:binding?.schema}:undefined;
+  },(source,tableCount)=>{
+    log.info('Completion',`Metadata for ${source.name} was truncated to safe limits (${tableCount} tables loaded); some tables, columns, or foreign keys may be omitted from SQL autocomplete.`);
   });
   context.subscriptions.push(
     vscode.languages.registerDocumentFormattingEditProvider('sql',{

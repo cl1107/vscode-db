@@ -1,14 +1,14 @@
 # VS Code DB
 
-在 VS Code 中管理数据库连接、浏览与编辑表数据、编写并执行 SQL。数据库能力基于固定版本的 [OpenIDEA v0.1.57](https://github.com/l0ng-ai/openidea/releases/tag/v0.1.57) Rust sidecar，扩展只负责 VS Code 交互层，无需打开 OpenIDEA 桌面程序。
+在 VS Code 中管理数据库连接、浏览与编辑表数据、编写并执行 SQL。数据库引擎完全基于自研的 **.NET 11 (`net11.0`) `vscode-db-server`**，不再依赖任何第三方 sidecar。
 
 ![VS Code DB 界面预览](media/screenshot.png)
 
 ## 支持与要求
 
 - **支持数据库**：PostgreSQL、MySQL / MariaDB、Oracle、SQL Server、ClickHouse、SQLite
-- **运行环境**：桌面版 VS Code 1.93+；支持 macOS / Linux（ARM64、x64），暂不提供 Windows 原生后端
-- **工作区信任**：受限工作区（Untrusted Workspace）不会启动 sidecar
+- **运行环境**：桌面版 VS Code 1.93+；支持 macOS / Linux / Windows（ARM64、x64）
+- **工作区信任**：受限工作区（Untrusted Workspace）不会启动数据库服务
 
 ## 核心功能
 
@@ -51,14 +51,14 @@
 - **VSIX 安装**：通过 VS Code 命令面板执行 **Extensions: Install from VSIX…** 安装构建好的 `.vsix` 包。
 - **源码运行**：克隆仓库后执行依赖安装与构建（见下方[本地开发与验证](#本地开发与验证)），在 VS Code 中按 **F5** 启动扩展开发宿主。
 
-### 2. 获取 Sidecar
+### 2. 获取或构建数据库服务 (`vscode-db-server`)
 
-VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图或执行数据库命令时，扩展会自动下载固定版本的官方 v0.1.57 sidecar 并校验 SHA-256（由 `vscode-db.autoDownloadSidecar` 控制，默认开启）。
+扩展使用自研 `.NET 11` 单文件可执行程序 `vscode-db-server`。打包或源码开发时可通过 `npm run build:server` 直接生成到 `bin/v1.0.0/<os>-<arch>/`（优先加载内置二进制）。
 
-如访问 GitHub 较慢或处于离线环境，可任选其一：
-- 配置镜像源：`vscode-db.downloadMirror`（支持 HTTPS 目录基址或包含 `{url}` 的模板）
+如未内置或需自定义路径，可任选其一：
+- 指定已有二进制：将 `vscode-db-server` 绝对路径填到 `vscode-db.serverPath`
+- 配置镜像源：`vscode-db.downloadMirror`（支持 HTTPS 目录基址或包含 `{url}` 的模板，下载时校验 SHA-256）
 - 手动重装：在命令面板运行 **VS Code DB: Download / Reinstall Sidecar**
-- 指定已有二进制：将已验证的 v0.1.57 `openidea-server` 绝对路径填到 `vscode-db.serverPath`
 
 ### 3. 开始使用
 
@@ -86,7 +86,7 @@ VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图�
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `vscode-db.serverPath` | `""` | 本地已验证的 `openidea-server` v0.1.57 可执行文件绝对路径 |
+| `vscode-db.serverPath` | `""` | 本地 `vscode-db-server` v1.0.0 可执行文件绝对路径 |
 | `vscode-db.autoDownloadSidecar` | `true` | 首次使用时自动下载并校验固定版本 sidecar |
 | `vscode-db.downloadMirror` | `""` | 下载 sidecar 的 HTTPS 镜像基址或 `{url}` 模板 |
 | `vscode-db.oracleTnsAdmin` | `""` | 包含 `tnsnames.ora` 的目录绝对路径（修改后需停止 sidecar 生效） |
@@ -111,13 +111,14 @@ VSIX 包不包含 sidecar 二进制文件。首次打开 **Connections** 视图�
 
 ## 本地开发与验证
 
-开发与打包需要 **Node.js 22+**。
+开发与打包需要 **Node.js 22+** 与 **.NET 11 SDK**。
 
 ```sh
 npm ci
-npm run sidecar:install  # 下载固定版本 sidecar 并校验 SHA-256
+npm run build:server     # 编译发布自研 .NET 11 vscode-db-server 单文件二进制
 npm run check            # TypeScript 类型检查
 npm run build            # 构建扩展与 Webview 资源
+npm run test:server      # 运行 .NET 11 服务端单元测试
 npm run package          # 打包 .vsix
 ```
 
@@ -125,12 +126,12 @@ npm run package          # 打包 .vsix
 
 ```sh
 npm test
-OPENIDEA_SERVER_BINARY=/path/to/openidea-server npm test
-OPENIDEA_SERVER_BINARY=/path/to/openidea-server npm run test:host
+VSCODE_DB_SERVER_BINARY=/path/to/vscode-db-server npm test
+VSCODE_DB_SERVER_BINARY=/path/to/vscode-db-server npm run test:host
 ```
 
-提供真实 sidecar 时，集成测试会使用临时 SQLite 数据库验证分页、筛选、DDL、写入、事务提交/回滚与长查询取消；扩展宿主测试会验证连接表单、SQL Console、结果面板与表数据视图（可通过 `VSCODE_EXECUTABLE` 指定本机 VS Code 路径）。MySQL 与 Oracle 的 CI 验证使用临时容器，不连接业务库。
+提供自研 `vscode-db-server` 时，集成测试会使用临时 SQLite 数据库验证分页、筛选、DDL、写入、事务提交/回滚、Agent 原生隔离会话与长查询取消；扩展宿主测试会验证连接表单、SQL Console、结果面板与表数据视图（可通过 `VSCODE_EXECUTABLE` 指定本机 VS Code 路径）。MySQL 与 Oracle 的 CI 验证使用临时容器，不连接业务库。
 
 ---
 
-本项目与 OpenIDEA 官方无隶属关系；上游 sidecar 程序按需单独获取，源码未复制到本仓库。
+自研数据库服务源码位于 `server/` 目录，基于 .NET 11 与官方/主流数据库驱动实现。

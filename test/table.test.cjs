@@ -53,10 +53,10 @@ test('reference filters keep foreign key order, skip NULLs and preserve MySQL in
   assert.equal(dataFilter(target.filters,[{name:'category',typeName:'TEXT'},{name:'id',typeName:'BIGINT'}],'mysql'),
     "(`id` = 9007199254740993) AND (`category` = 'O''Reilly')");
 });
-test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edit',{skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
+test('upstream table RPC: filter, sorting, pages, DDL and committed PK-based edit',{skip:!process.env.VSCODE_DB_SERVER_BINARY},async()=>{
   const folder=await mkdtemp(join(tmpdir(),'vscode-db-table-'));
   const file=join(folder,'data.sqlite');
-  const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(folder,'state')});
+  const db=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(folder,'state')});
   const source={id:'grid-fixture',name:'Grid fixture',driver:'sqlite',file,readOnly:false};
   const target={id:source.id,schema:'main',table:'people'};
   const get=async(offset,filter=null)=>decodePage(await db.tableCommand('db_table_page',{...target,request:db.nextRequestId(),sort:[{column:'id',descending:true}],offset,limit:1,filter}));

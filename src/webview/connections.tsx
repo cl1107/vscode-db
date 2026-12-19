@@ -27,7 +27,7 @@ const colorOptions:{value:''|Color;label:string}[]=[
 ];
 type Draft={
   name:string;driver:Driver;host:string;port:string;database:string;user:string;password:string;clearPassword:boolean;
-  file:string;ssl:'prefer'|'verifyFull';readOnly:boolean;oracleMode:'service'|'alias'|'ezconnect'|'descriptor';
+  file:string;ssl:'prefer'|'verifyFull';readOnly:boolean;oracleMode:'service'|'sid'|'alias'|'ezconnect'|'descriptor';
   color:''|Color;comment:string;
   sshEnabled:boolean;sshHost:string;sshPort:string;sshUser:string;sshAuth:SshAuth;sshKeyFile:string;sshSecret:string;clearSshSecret:boolean;
 };
@@ -43,9 +43,10 @@ function draftOf(source:Source|null):Draft{
   if(!source)return base;
   if(source.driver==='sqlite')return {...base,file:source.file};
   const ssh=source.ssh;
+  const isOracleSid=source.driver==='oracle'&&/^sid:/i.test(source.database);
   return {
-    ...base,host:source.host,port:String(source.port),database:source.database,user:source.user,ssl:source.ssl,
-    oracleMode:source.driver!=='oracle'?'service':source.database.startsWith('(')?'descriptor':source.database.includes('/')?'ezconnect':!source.host?'alias':'service',
+    ...base,host:source.host,port:String(source.port),database:isOracleSid?source.database.slice(4):source.database,user:source.user,ssl:source.ssl,
+    oracleMode:source.driver!=='oracle'?'service':isOracleSid?'sid':source.database.startsWith('(')?'descriptor':source.database.includes('/')?'ezconnect':!source.host?'alias':'service',
     sshEnabled:Boolean(ssh?.enabled),sshHost:ssh?.host??'',sshPort:String(ssh?.port??22),sshUser:ssh?.user??'',
     sshAuth:ssh?.auth??'openSsh',sshKeyFile:ssh?.keyFile??''
   };
@@ -76,8 +77,8 @@ function Connection({source,workspaceName}:{source:Source|null;workspaceName?:st
     setStatus(undefined);setBusy(action);vscode.postMessage({action,draft,link});
   }
   const oracle=draft.driver==='oracle',sqlite=draft.driver==='sqlite';
-  const address=!oracle||draft.oracleMode==='service';
-  const dbLabel=!oracle?'Database':{service:'Service name',alias:'TNS alias',ezconnect:'Easy Connect address',descriptor:'TNS descriptor'}[draft.oracleMode];
+  const address=!oracle||draft.oracleMode==='service'||draft.oracleMode==='sid';
+  const dbLabel=!oracle?'Database':{service:'Service name',sid:'SID',alias:'TNS alias',ezconnect:'Easy Connect address',descriptor:'TNS descriptor'}[draft.oracleMode];
   const hasExistingSsh=Boolean(source&&source.driver!=='sqlite'&&source.ssh?.enabled);
   return <main>
     <header><h1>{source?'Edit Database Connection':'Add Database Connection'}</h1><p>To check your settings, select Test Connection. A failed test leaves the form intact.</p></header>
@@ -88,7 +89,7 @@ function Connection({source,workspaceName}:{source:Source|null;workspaceName?:st
           <label>Connection name<input value={draft.name} onChange={e=>update('name',e.target.value)} autoFocus placeholder="e.g. Test database"/></label>
           <label>Driver<select value={draft.driver} onChange={e=>{const driver=e.target.value;if(isDriver(driver)){set(d=>({...d,driver,port:defaults[driver],password:'',clearPassword:false}));setStatus(undefined);}}}>{Object.entries(driverOptions).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
           {sqlite?<label className="wide">Database file<span className="file"><input value={draft.file} onChange={e=>update('file',e.target.value)} placeholder="Absolute path to an existing database"/><button type="button" className="secondary" onClick={()=>vscode.postMessage({action:'browse'})}>Browse…</button></span></label>:<>
-            {oracle&&<label className="wide">Connection type<select value={draft.oracleMode} onChange={e=>{const mode=e.target.value;if(mode==='service'||mode==='alias'||mode==='ezconnect'||mode==='descriptor')update('oracleMode',mode);}}><option value="service">Service name</option><option value="alias">TNS alias</option><option value="ezconnect">Easy Connect</option><option value="descriptor">TNS descriptor</option></select></label>}
+            {oracle&&<label className="wide">Connection type<select value={draft.oracleMode} onChange={e=>{const mode=e.target.value;if(mode==='service'||mode==='sid'||mode==='alias'||mode==='ezconnect'||mode==='descriptor')update('oracleMode',mode);}}><option value="service">Service name</option><option value="sid">SID (legacy)</option><option value="alias">TNS alias</option><option value="ezconnect">Easy Connect</option><option value="descriptor">TNS descriptor</option></select></label>}
             {address&&<><label>Host<input value={draft.host} onChange={e=>update('host',e.target.value)} spellCheck={false}/></label>
             <label>Port<input value={draft.port} onChange={e=>update('port',e.target.value)} inputMode="numeric"/></label></>}
             <label className="wide">{dbLabel}{oracle&&draft.oracleMode==='descriptor'?<textarea value={draft.database} onChange={e=>update('database',e.target.value)} rows={4} spellCheck={false}/>:<input value={draft.database} onChange={e=>update('database',e.target.value)} spellCheck={false} placeholder={draft.driver==='clickhouse'?'default':''}/>}

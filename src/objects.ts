@@ -29,7 +29,7 @@ function qualified(address:TableAddress){return [address.schema,address.table].f
 
 export async function tableObjectNodes(engine:Engine,address:TableAddress):Promise<ObjectGroup[]>{
   const raw=await engine.objectCommand('db_table_details',address);
-  if(!record(raw))throw new Error('Invalid table metadata returned by OpenIDEA.');
+  if(!record(raw))throw new Error('Invalid table metadata returned by database server.');
   const indexes:CatalogObject[]=[];
   const constraints:CatalogObject[]=[];
   const triggers:CatalogObject[]=[];
@@ -86,7 +86,7 @@ export async function tableObjectNodes(engine:Engine,address:TableAddress):Promi
 
 export async function schemaObjectNodes(engine:Engine,address:Address):Promise<ObjectGroup[]>{
   const raw=await engine.objectCommand('db_schema_objects',address);
-  if(!record(raw))throw new Error('Invalid schema metadata returned by OpenIDEA.');
+  if(!record(raw))throw new Error('Invalid schema metadata returned by database server.');
   const groups:Array<{label:string;icon:string;objects:CatalogObject[]}>=
     [{label:'Routines',icon:'symbol-function',objects:[]},{label:'Packages',icon:'package',objects:[]},{label:'Sequences',icon:'symbol-number',objects:[]}];
   for(const [i,routine] of rows(raw.routines).entries()){

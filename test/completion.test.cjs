@@ -9,7 +9,10 @@ let provider;
 class Range {constructor(start,end){this.start=start;this.end=end;}}
 class CompletionItem {constructor(label,kind){this.label=label;this.kind=kind;}}
 class CompletionList {constructor(items,isIncomplete){this.items=items;this.isIncomplete=isIncomplete;}}
-const vscode={Range,CompletionItem,CompletionList,workspace:{isTrusted:true},languages:{
+const statusMessages=[];
+const vscode={Range,CompletionItem,CompletionList,workspace:{isTrusted:true},window:{
+ setStatusBarMessage(text,ms){statusMessages.push({text,ms});return {dispose(){}};}
+},languages:{
  registerCompletionItemProvider(_selector,registered){provider=registered;return {dispose(){provider=undefined;}};}
 }};
 new Function('module','exports','require',bundle)(compiled,compiled.exports,id=>id==='vscode'?vscode:local(id));
@@ -50,5 +53,24 @@ test('provider uses only bound datasource and reuses its cached model',async()=>
  assert.deepEqual(await labels(),['order_id','total']);
  assert.deepEqual(await labels(),['order_id','total']);
  assert.deepEqual(engine.calls,[{id:'fixture'}]);
+ assert.equal(statusMessages.length,0);
+ disposable.dispose();
+});
+
+test('provider surfaces a single restrained notice when completion metadata is truncated',async()=>{
+ const {registerSqlCompletion}=compiled.exports;
+ statusMessages.length=0;
+ const notices=[];
+ const context={subscriptions:[]};
+ const engine={calls:[],async completionData(args){this.calls.push(args);return {...model,truncated:true};}};
+ const source={id:'big-db',name:'Large DB',driver:'oracle',host:'db',port:1521,database:'sid:ORCL',user:'u',ssl:'prefer',readOnly:true};
+ const disposable=registerSqlCompletion(context,()=>({engine,source}),(s,count)=>notices.push({id:s.id,count}));
+ const input='SELECT o. FROM orders AS o';
+ const document={getText:r=>r?input.slice(r.start,r.end):input,offsetAt:x=>x,positionAt:x=>Math.min(input.length,x),getWordRangeAtPosition:()=>undefined};
+ await provider.provideCompletionItems(document,9,{isCancellationRequested:false});
+ await provider.provideCompletionItems(document,9,{isCancellationRequested:false});
+ assert.deepEqual(notices,[{id:'big-db',count:2}]);
+ assert.equal(statusMessages.length,1);
+ assert.match(statusMessages[0].text,/Large DB.*truncated.*2 tables/i);
  disposable.dispose();
 });

@@ -120,7 +120,7 @@ function inferEdges(
 }
 
 /**
- * Builds an ER diagram directly from `db_table_details` results (matching OpenIDEA's
+ * Builds an ER diagram directly from `db_table_details` results (matching the server's
  * Diagrams › Show Diagram), with case-insensitive FK matching and virtual FK inference.
  */
 export function buildDiagramFromDetails(

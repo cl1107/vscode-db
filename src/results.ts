@@ -493,14 +493,14 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
       }
       context.onSaved(target,affected);
       if(affected!==edits.length){
-        warning=`OpenIDEA reported ${affected} changed row(s) for ${edits.length} staged row(s). Review the refreshed result.`;
+        warning=`Database server reported ${affected} changed row(s) for ${edits.length} staged row(s). Review the refreshed result.`;
       }else message=`Saved changes to ${affected} row(s) of ${table}.`;
       if(view.closed||!view.runs.includes(run))return;
       try{
         await this.#refresh(view,run,result,context);
         run.editing=editing;
       }catch(error){
-        warning=`OpenIDEA reported ${affected} changed row(s), but refreshing failed: ${explain(error)} Rerun the SELECT before editing again.`;
+        warning=`Database server reported ${affected} changed row(s), but refreshing failed: ${explain(error)} Rerun the SELECT before editing again.`;
       }
     }finally{
       view.busy=false;

@@ -6,15 +6,16 @@ import {dirname, isAbsolute, join} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {createGunzip} from 'node:zlib';
 
-export const DEFAULT_RELEASE_BASE = 'https://github.com/l0ng-ai/openidea/releases/download';
+export const DEFAULT_RELEASE_BASE = 'https://github.com/cl1107/vscode-db/releases/download';
 
-export type SidecarOs = 'macos' | 'linux';
+export type SidecarOs = 'macos' | 'linux' | 'windows';
 export type SidecarArch = 'aarch64' | 'x86_64';
 
 export type SupportedPlatformTarget = {
   supported: true;
   os: SidecarOs;
   arch: SidecarArch;
+  rid: string;
   asset: string;
   checksumAsset: string;
   binaryName: string;
@@ -67,41 +68,49 @@ export function resolvePlatformTarget(options: {
   const platform = options.platform ?? process.platform;
   const rawArch = options.arch ?? process.arch;
 
-  if (platform === 'win32') {
-    return {
-      supported: false,
-      reason: `Official OpenIDEA sidecar v${options.version} only provides macOS and Linux builds (Windows native is not supported). Use WSL / Remote - SSH, or configure vscode-db.serverPath if you have a compatible binary.`
-    };
-  }
-
   let os: SidecarOs;
-  if (platform === 'darwin') os = 'macos';
-  else if (platform === 'linux') os = 'linux';
-  else {
+  let ridOs: string;
+  if (platform === 'darwin') {
+    os = 'macos';
+    ridOs = 'osx';
+  } else if (platform === 'linux') {
+    os = 'linux';
+    ridOs = 'linux';
+  } else if (platform === 'win32') {
+    os = 'windows';
+    ridOs = 'win';
+  } else {
     return {
       supported: false,
-      reason: `Unsupported operating system "${platform}". Official OpenIDEA sidecar v${options.version} supports macOS and Linux (arm64/x64).`
+      reason: `Unsupported operating system "${platform}". VS Code DB server v${options.version} supports macOS, Linux, and Windows (arm64/x64).`
     };
   }
 
   let arch: SidecarArch;
-  if (rawArch === 'arm64' || rawArch === 'aarch64') arch = 'aarch64';
-  else if (rawArch === 'x64' || rawArch === 'x86_64' || rawArch === 'amd64') arch = 'x86_64';
-  else {
+  let ridArch: string;
+  if (rawArch === 'arm64' || rawArch === 'aarch64') {
+    arch = 'aarch64';
+    ridArch = 'arm64';
+  } else if (rawArch === 'x64' || rawArch === 'x86_64' || rawArch === 'amd64') {
+    arch = 'x86_64';
+    ridArch = 'x64';
+  } else {
     return {
       supported: false,
-      reason: `Unsupported CPU architecture "${rawArch}". Official OpenIDEA sidecar v${options.version} supports arm64 and x64.`
+      reason: `Unsupported CPU architecture "${rawArch}". VS Code DB server v${options.version} supports arm64 and x64.`
     };
   }
 
-  const asset = `openidea-server-${os}-${arch}.gz`;
+  const binaryName = os === 'windows' ? 'vscode-db-server.exe' : 'vscode-db-server';
+  const asset = `vscode-db-server-${os}-${arch}.gz`;
   return {
     supported: true,
     os,
     arch,
+    rid: `${ridOs}-${ridArch}`,
     asset,
     checksumAsset: `${asset}.sha256`,
-    binaryName: 'openidea-server'
+    binaryName
   };
 }
 
@@ -119,7 +128,7 @@ export function legacyBinaryPath(version: string, target: SupportedPlatformTarge
 
 async function isExecutable(filePath: string): Promise<boolean> {
   try {
-    await access(filePath, constants.X_OK);
+    await access(filePath, process.platform === 'win32' ? constants.R_OK : constants.X_OK);
     return true;
   } catch {
     return false;
@@ -150,7 +159,7 @@ export async function findExistingSidecar(options: {
     return {
       kind: 'configured-invalid',
       path: configured,
-      reason: `Configured openidea-server was not found or is not executable: ${configured}`
+      reason: `Configured vscode-db-server was not found or is not executable: ${configured}`
     };
   }
 
@@ -244,7 +253,7 @@ async function fetchWithTimeout(
   const onParentAbort = () => controller.abort();
   if (options.signal) {
     if (options.signal.aborted) {
-      throw new SidecarInstallError('cancelled', 'Sidecar download was cancelled.');
+      throw new SidecarInstallError('cancelled', 'Database server download was cancelled.');
     }
     options.signal.addEventListener('abort', onParentAbort, {once: true});
   }
@@ -272,10 +281,10 @@ async function fetchWithTimeout(
       throw new SidecarInstallError('network', `Download timed out while fetching ${url}.`, {cause: error});
     }
     if (isAbortError(error, options.signal)) {
-      throw new SidecarInstallError('cancelled', 'Sidecar download was cancelled.', {cause: error});
+      throw new SidecarInstallError('cancelled', 'Database server download was cancelled.', {cause: error});
     }
     const detail = error instanceof Error ? error.message : String(error);
-    throw new SidecarInstallError('network', `Network error while downloading sidecar: ${detail}`, {cause: error});
+    throw new SidecarInstallError('network', `Network error while downloading database server: ${detail}`, {cause: error});
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onParentAbort);
@@ -338,7 +347,7 @@ export async function downloadSidecar(options: {
         while (true) {
           if (options.signal?.aborted) {
             await reader.cancel();
-            throw new SidecarInstallError('cancelled', 'Sidecar download was cancelled.');
+            throw new SidecarInstallError('cancelled', 'Database server download was cancelled.');
           }
           const {done, value} = await reader.read();
           if (done) break;
@@ -363,10 +372,10 @@ export async function downloadSidecar(options: {
       fileStream.destroy();
       if (error instanceof SidecarInstallError) throw error;
       if (isAbortError(error, options.signal)) {
-        throw new SidecarInstallError('cancelled', 'Sidecar download was cancelled.', {cause: error});
+        throw new SidecarInstallError('cancelled', 'Database server download was cancelled.', {cause: error});
       }
       const detail = error instanceof Error ? error.message : String(error);
-      throw new SidecarInstallError('network', `Failed while receiving sidecar archive: ${detail}`, {cause: error});
+      throw new SidecarInstallError('network', `Failed while receiving server archive: ${detail}`, {cause: error});
     }
 
     options.onProgress?.({phase: 'verifying'});
@@ -386,12 +395,12 @@ export async function downloadSidecar(options: {
         createGunzip(),
         createWriteStream(extractedPath, {mode: 0o755})
       );
-      await chmod(extractedPath, 0o755);
+      if (process.platform !== 'win32') await chmod(extractedPath, 0o755);
       await rename(extractedPath, options.targetPath);
     } catch (error) {
       if (error instanceof SidecarInstallError) throw error;
       const detail = error instanceof Error ? error.message : String(error);
-      throw new SidecarInstallError('fs', `Failed to extract or install sidecar binary: ${detail}`, {cause: error});
+      throw new SidecarInstallError('fs', `Failed to extract or install server binary: ${detail}`, {cause: error});
     }
 
     return options.targetPath;

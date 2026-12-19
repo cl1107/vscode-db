@@ -5,11 +5,11 @@ import {isAbsolute, join} from 'node:path';
 import {Transform, type TransformCallback} from 'node:stream';
 import {createMessageConnection, StreamMessageReader, StreamMessageWriter} from 'vscode-jsonrpc/node';
 
-import {executeInAgentProject,supportsAgentSql,type AgentCommand,type AgentCredentials,type AgentSqlInput} from './agent/sidecar-sql';
+import {executeInAgentSession,supportsAgentSql,type AgentCommand,type AgentCredentials,type AgentSqlInput} from './agent/sidecar-sql';
 import {AgentError} from './agent/protocol';
 
-export const VERSION = '0.1.57';
-export const PROTOCOL = 4;
+export const VERSION = '1.0.0';
+export const PROTOCOL = 1;
 export const drivers = ['oracle', 'sqlite', 'postgres', 'mysql', 'sqlServer', 'clickhouse'] as const;
 export type Driver = typeof drivers[number];
 export type ServerDriver = Exclude<Driver,'sqlite'>;
@@ -30,11 +30,16 @@ export const driverLabels:Record<Driver,string> = {
 export function sshNeedsSecret(source:Source):boolean {
   return source.driver!=='sqlite'&&Boolean(source.ssh?.enabled)&&source.ssh?.auth!=='openSsh';
 }
-export function oracleEndpoint(value:string,mode:'service'|'alias',host='localhost',port=1521) {
+export function oracleEndpoint(value:string,mode:'service'|'sid'|'alias',host='localhost',port=1521) {
   const database=value.trim();
   if(database.startsWith('(')) return {host:'',port:1521,database};
+  if(mode==='sid'){
+    const sid=database.replace(/^sid:/i,'').trim();
+    if(!/^[a-z0-9_$#.-]+$/i.test(sid))throw new Error('Invalid Oracle SID.');
+    const address=host.includes(':')&&!host.startsWith('[')?'['+host+']':host;
+    return {host:address,port,database:'sid:'+sid};
+  }
   if(database.includes('/')){
-    // The pinned Rust driver constructs EZConnect from separate fields.
     const match=/^(?:\/\/)?(\[[0-9a-f:.]+\]|[a-z0-9_.-]+)(?::(\d+))?\/([a-z0-9_$#.-]+)$/i.exec(database);
     if(!match) throw new Error('Use host:port/service, or a TNS descriptor for advanced Oracle options.');
     const parsedPort=Number(match[2]??1521);
@@ -58,7 +63,7 @@ export type DetailIndex = {name:string; unique:boolean; columns:string[]; key:'p
 export type ForeignKey = {schema:string; table:string; columns:string[]; refSchema:string; refTable:string; refColumns:string[]};
 export type TableDetails = {comment:string|null; columns:DetailColumn[]; indexes:DetailIndex[]; foreignKeys:ForeignKey[]};
 export type CompletionTable = {schema:string; name:string; kind:string; columns:{name:string;dataType:string;nullable:boolean;primaryKey:boolean;hasDefault:boolean}[]};
-export type CompletionModel = {defaultSchema:string; tables:CompletionTable[]; foreignKeys:ForeignKey[]};
+export type CompletionModel = {defaultSchema:string; tables:CompletionTable[]; foreignKeys:ForeignKey[]; truncated?:boolean};
 export type ObjectRpcCommand = 'db_table_details'|'db_schema_objects'|'db_object_ddl';
 export type TableRpcCommand = 'db_table_page'|'db_apply_edits'|'db_ddl'|'db_table_details'|'cancel_request';
 type Statement = {text:string; from:number; to:number};
@@ -67,23 +72,23 @@ export function record(x:unknown): x is Record<string, unknown> {
   return typeof x === 'object' && x !== null && !Array.isArray(x);
 }
 function list<T>(x:unknown, decode:(value:unknown)=>T):T[] {
-  if (!Array.isArray(x)) throw new Error('Unexpected OpenIDEA response: expected a list.');
+  if (!Array.isArray(x)) throw new Error('Unexpected database server response: expected a list.');
   return x.map(value=>decode(value));
 }
 function str(x:unknown):string {
-  if (typeof x !== 'string') throw new Error('Unexpected OpenIDEA response: expected text.');
+  if (typeof x !== 'string') throw new Error('Unexpected database server response: expected text.');
   return x;
 }
 function field(x:unknown,k:string):unknown {
-  if (!record(x)) throw new Error('Unexpected OpenIDEA response: expected an object.');
+  if (!record(x)) throw new Error('Unexpected database server response: expected an object.');
   return x[k];
 }
 function num(x:unknown):number {
-  if (typeof x !== 'number' || !Number.isFinite(x)) throw new Error('Unexpected OpenIDEA response: expected a number.');
+  if (typeof x !== 'number' || !Number.isFinite(x)) throw new Error('Unexpected database server response: expected a number.');
   return x;
 }
 function flag(x:unknown):boolean {
-  if (typeof x !== 'boolean') throw new Error('Unexpected OpenIDEA response: expected a flag.');
+  if (typeof x !== 'boolean') throw new Error('Unexpected database server response: expected a flag.');
   return x;
 }
 function column(x:unknown,key='typeName'):Column {
@@ -101,7 +106,7 @@ function outcome(x:unknown):Outcome {
   if(typeof affected==='number')return {kind:'affected',sql,count:num(affected),elapsedMs:num(field(raw,'elapsedMs'))};
   const columns=list(field(raw,'columns'),column);
   const rows=list(field(raw,'rows'), row => list(row, cell => cell === null ? null : str(cell)));
-  if (rows.some(row=>row.length!==columns.length)) throw new Error('Unexpected OpenIDEA response: row width mismatch.');
+  if (rows.some(row=>row.length!==columns.length)) throw new Error('Unexpected database server response: row width mismatch.');
   const cuts=field(raw,'truncated');
   const cutCells=Array.isArray(cuts)?list(cuts,x=>({row:num(field(x,'row')),column:num(field(x,'column')),length:num(field(x,'length'))})):[];
   return {kind:'rows',sql,grid:{columns,rows,hasMore:flag(field(raw,'hasMore')),elapsedMs:num(field(raw,'elapsedMs')),truncated:cutCells.length,cutCells}};
@@ -122,7 +127,7 @@ function safeSource(raw:unknown):Source {
     ...(typeof commentValue==='string'&&commentValue?{comment:commentValue}:{})
   };
   if (driver === 'sqlite') return {id,name,driver,file:str(field(raw,'file')),readOnly,...extra};
-  if (typeof driver!=='string'||!drivers.includes(driver as Driver)) throw new Error('Unsupported sidecar driver.');
+  if (typeof driver!=='string'||!drivers.includes(driver as Driver)) throw new Error('Unsupported database driver.');
   const ssl=field(raw,'ssl');
   if (ssl !== 'prefer' && ssl !== 'verifyFull') throw new Error('Unsupported TLS setting.');
   const ssh=safeSsh(field(raw,'ssh'));
@@ -132,17 +137,7 @@ function foreignKey(x:unknown):ForeignKey {
   return {schema:str(field(x,'schema')),table:str(field(x,'table')),columns:list(field(x,'columns'),str),
     refSchema:str(field(x,'refSchema')),refTable:str(field(x,'refTable')),refColumns:list(field(x,'refColumns'),str)};
 }
-function basicAgentProfile(raw:unknown,source:Source) {
-  if(!record(raw)||raw.global!==false||raw.pluginOwner||raw.pluginSourceId||raw.urlOnly||raw.url||
-    raw.externalTunnel||raw.sslCaFile||raw.sslCertFile||raw.sslKeyFile||raw.jdbcDriver||
-    (raw.properties!==undefined&&(!Array.isArray(raw.properties)||raw.properties.length!==0)))return false;
-  if(record(raw.ssh)&&raw.ssh.enabled&&(raw.ssh.config||raw.ssh.saveSecret))return false;
-  // Oracle fixes auto-commit when its connection opens. A manual GUI profile
-  // is safe to clone because the scratch profile always starts in auto mode.
-  if(raw.options!==undefined&&(!record(raw.options)||
-    (raw.options.transaction!=='auto'&&!(source.driver==='oracle'&&raw.options.transaction==='manual'))||
-    raw.options.defaultSchema||raw.options.timeZone||raw.options.startupScript||raw.options.keepAliveSecs||
-    raw.options.autoDisconnectSecs))return false;
+function matchesSavedProfile(raw:unknown,source:Source) {
   try { return JSON.stringify(safeSource(raw))===JSON.stringify(source); }
   catch {return false;}
 }
@@ -159,12 +154,14 @@ export function decodeTableDetails(raw:unknown):TableDetails {
   };
 }
 export function decodeCompletion(raw:unknown):CompletionModel {
+  const truncated=field(raw,'truncated');
   return {
     defaultSchema:str(field(raw,'defaultSchema')),
     tables:list(field(raw,'tables'),x=>({schema:str(field(x,'schema')),name:str(field(x,'name')),kind:str(field(x,'kind')),
       columns:list(field(x,'columns'),c=>({name:str(field(c,'name')),dataType:str(field(c,'dataType')),nullable:flag(field(c,'nullable')),
         primaryKey:flag(field(c,'primaryKey')),hasDefault:flag(field(c,'hasDefault'))}))})),
-    foreignKeys:list(field(raw,'foreignKeys'),foreignKey)
+    foreignKeys:list(field(raw,'foreignKeys'),foreignKey),
+    ...(truncated===true?{truncated:true}:{})
   };
 }
 function planNode(x:unknown):PlanNode {
@@ -174,7 +171,7 @@ function planNode(x:unknown):PlanNode {
 }
 export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; workspaceStorage?:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
-type Command = AgentCommand|'open_project'|'project_trust_set'|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
+type Command = AgentCommand|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
   'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
   'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|'db_history'|
   'db_remove_history'|'db_explain'|'db_databases'|'db_create_database'|'db_drop_database'|'db_table_grants'|
@@ -198,15 +195,15 @@ export class RpcFrameGuard extends Transform {
         const head=Buffer.concat([this.#header,input.subarray(at,Math.min(input.length,at+8192-prior))]);
         const boundary=head.indexOf('\r\n\r\n');
         if(boundary<0){
-          if(head.length>=8192)throw new Error('Invalid OpenIDEA frame header.');
+          if(head.length>=8192)throw new Error('Invalid database server frame header.');
           this.#header=head;break;
         }
         const end=boundary+4;
         const sizes=[...head.subarray(0,boundary).toString('ascii').matchAll(/^Content-Length: *([0-9]+) *$/gim)];
-        if(sizes.length!==1)throw new Error('Invalid OpenIDEA frame length.');
+        if(sizes.length!==1)throw new Error('Invalid database server frame length.');
         const size=Number(sizes[0][1]);
         if(!Number.isSafeInteger(size)||size<1||size>this.limit)
-          throw new Error('OpenIDEA returned a result above the safe size limit. Use fewer rows or select fewer columns.');
+          throw new Error('Database server returned a result above the safe size limit. Use fewer rows or select fewer columns.');
         this.push(head.subarray(0,end));at+=end-prior;
         this.#header=Buffer.alloc(0);this.#remaining=size;
       }
@@ -228,31 +225,39 @@ export class Sidecar {
   constructor(private readonly options:SidecarOptions) {}
 
   start():Promise<void> {
-    if (this.#disposed) return Promise.reject(new Error('Sidecar was stopped. Retry the command.'));
+    if (this.#disposed) return Promise.reject(new Error('Database server was stopped. Retry the command.'));
     return this.#ready ??= this.#start().catch(e=>{this.close();throw e;});
   }
   async #start() {
     const {binary:binaryOption,storage,tnsAdmin}=this.options;
     const generation=this.#generation;
     const binary=typeof binaryOption==='function'?await binaryOption():binaryOption;
-    if (generation!==this.#generation) throw new Error('Sidecar startup was stopped.');
-    if (!isAbsolute(binary)) throw new Error('Set VS Code DB: Server Path to an absolute path or run VS Code DB: Download / Reinstall Sidecar.');
-    try { await access(binary,constants.X_OK); } catch {
-      throw new Error('openidea-server is missing or not executable. Run VS Code DB: Download / Reinstall Sidecar or set VS Code DB: Server Path.');
+    if (generation!==this.#generation) throw new Error('Database server startup was stopped.');
+    if (!isAbsolute(binary)) throw new Error('Set VS Code DB: Server Path to an absolute path or run VS Code DB: Download / Reinstall Server.');
+    try { await access(binary,process.platform==='win32'?constants.R_OK:constants.X_OK); } catch {
+      throw new Error('vscode-db-server is missing or not executable. Build/reinstall the server or set VS Code DB: Server Path.');
     }
     if (tnsAdmin) {
       if (!isAbsolute(tnsAdmin)) throw new Error('The Oracle TNS directory must be absolute.');
       await access(join(tnsAdmin,'tnsnames.ora'),constants.R_OK);
     }
-    const projectDir=join(storage,'project');
-    const serverHome=join(this.options.workspaceStorage??storage,'openidea-home');
-    await Promise.all([mkdir(projectDir,{recursive:true,mode:0o700}),mkdir(serverHome,{recursive:true,mode:0o700})]);
-    const project=await realpath(projectDir);
-    if (generation!==this.#generation) throw new Error('Sidecar startup was stopped.');
-    // Never open or grant OpenIDEA trust to the user's real VS Code workspace.
+    const storageDir=join(storage,'server-state');
+    const workspaceDir=this.options.workspaceStorage?join(this.options.workspaceStorage,'server-workspace'):undefined;
+    await mkdir(storageDir,{recursive:true,mode:0o700});
+    if (workspaceDir) await mkdir(workspaceDir,{recursive:true,mode:0o700});
+    const canonicalStorage=await realpath(storageDir);
+    const canonicalWorkspace=workspaceDir?await realpath(workspaceDir):undefined;
+    if (generation!==this.#generation) throw new Error('Database server startup was stopped.');
+
     const child=spawn(binary,['--stdio'],{
-      stdio:['pipe','pipe','ignore'],cwd:project,
-      env:{...process.env,OPENIDEA_SERVER_HOME:serverHome,OPENIDEA_LOG:'error',...(tnsAdmin?{TNS_ADMIN:tnsAdmin}:{})}
+      stdio:['pipe','pipe','ignore'],
+      cwd:canonicalStorage,
+      env:{
+        ...process.env,
+        VSCODE_DB_STORAGE:canonicalStorage,
+        ...(canonicalWorkspace?{VSCODE_DB_WORKSPACE_STORAGE:canonicalWorkspace}:{}),
+        ...(tnsAdmin?{TNS_ADMIN:tnsAdmin}:{})
+      }
     });
     this.#child=child;
     this.#transportError=undefined;
@@ -265,24 +270,22 @@ export class Sidecar {
     child.once('exit',()=>{if(this.#child===child)this.close();});
     client.onClose(()=>{if(this.#client===client)this.close();});
     client.listen();
-    const info=await this.#send('initialize',{version:PROTOCOL},10_000);
-    if (field(info,'protocol')!==PROTOCOL || field(info,'version')!==VERSION)
-      throw new Error(`Expected openidea-server ${VERSION}, protocol ${PROTOCOL}.`);
-    await this.#invoke('open_project',{path:project});
-    await this.#invoke('project_trust_set',{path:project,trusted:true,folder:false});
+    const info=await this.#send('initialize',{protocol:PROTOCOL},15_000);
+    if (field(info,'protocol')!==PROTOCOL || field(info,'version')!==VERSION || field(info,'engine')!=='vscode-db-server')
+      throw new Error(`Expected vscode-db-server ${VERSION}, protocol ${PROTOCOL}.`);
   }
   async #send(method:string,args:Args,ms:number,stopOnTimeout=true):Promise<unknown> {
     const client=this.#client;
-    if (!client) throw new Error('OpenIDEA sidecar is not running.');
+    if (!client) throw new Error('VS Code DB server is not running.');
     let timer:NodeJS.Timeout|undefined;
     try {
       return await Promise.race([client.sendRequest<unknown>(method,args),new Promise<never>((_,reject)=>{
-        timer=setTimeout(()=>{reject(new Error(stopOnTimeout?'OpenIDEA sidecar timed out and was stopped. Retry the command.':'OpenIDEA agent request timed out.'));if(stopOnTimeout)this.close();},ms);
+        timer=setTimeout(()=>{reject(new Error(stopOnTimeout?'VS Code DB server timed out and was stopped. Retry the command.':'VS Code DB agent request timed out.'));if(stopOnTimeout)this.close();},ms);
       })]);
     } catch(error){throw this.#transportError??error;} finally {clearTimeout(timer);}
   }
   #invoke(cmd:Command,args:Args={},ms=30_000) {
-    return this.#send('invoke',{window:'main',cmd,args},ms);
+    return this.#send('invoke',{cmd,args},ms);
   }
   async sources() {
     await this.start();
@@ -386,7 +389,7 @@ export class Sidecar {
       return list(await this.#invoke('db_explain',{request,id,statement,schema:schema??null,...(console?{console,consoleManual:manual??null}:{})},120_000),planNode);
     }finally{signal?.removeEventListener('abort',cancel);}
   }
-  /** Statement ranges the sidecar's dialect-aware splitter finds in `text` (selection when from<to, else the one at the caret). */
+  /** Statement ranges the server's dialect-aware splitter finds in `text` (selection when from<to, else the one at the caret). */
   async statements(id:string,text:string,from:number,to:number) {
     await this.start();
     return list(await this.#invoke('db_statements',{id,text,from,to}),statement);
@@ -395,7 +398,7 @@ export class Sidecar {
   async previewStatements(id:string,text:string) {
     if(!this.#ready||!this.running)return [];
     await this.#ready;
-    return list(await this.#send('invoke',{window:'main',cmd:'db_statements',args:{id,text,from:0,to:text.length}},3_000,false),statement);
+    return list(await this.#send('invoke',{cmd:'db_statements',args:{id,text,from:0,to:text.length}},3_000,false),statement);
   }
   async schemas(id:string) {
     await this.start(); return list(await this.#invoke('db_schemas',{id}),str);
@@ -435,7 +438,7 @@ export class Sidecar {
     await (console?this.#invoke('db_set_console_manual_commit',{id,manual,console}):this.#invoke('db_set_manual_commit',{id,manual}));
   }
   async transaction(id:string,commit:boolean,console?:string) {
-    if(!this.running)throw new Error('The sidecar stopped and the transaction session was lost.');
+    if(!this.running)throw new Error('The database server stopped and the transaction session was lost.');
     await (console?this.#invoke('db_finish_console_transaction',{id,commit,console}):this.#invoke('db_finish_transaction',{id,commit}));
   }
   async releaseConsole(console:string,id:string) {
@@ -456,8 +459,6 @@ export class Sidecar {
     const cancel=()=>{void this.#invoke('cancel_request',{id:request}).catch(()=>{});};
     signal?.addEventListener('abort',cancel,{once:true});
     try {
-      // The 0.1.57 page RPC may execute the SQL again after a cursor miss,
-      // even on a SELECT. For result tabs make exactly one request; page the captured snapshot.
       const rows=capture?Math.max(1,Math.min(5000,Math.max(1,Math.floor(capture.rows)||1000),Math.floor(5000/statements.length))):
         Math.max(1,Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/statements.length)));
       const cellLimit=capture?Math.min(262144,Math.max(512,Math.floor(capture.cellUnits)||32768)):512;
@@ -478,25 +479,23 @@ export class Sidecar {
   async executeAgentSql(source:Source,input:AgentSqlInput,credentials:AgentCredentials,signal:AbortSignal,authorize:()=>Promise<void>) {
     const unavailable=()=>new AgentError('SQL_UNAVAILABLE','This profile has no supported isolated SQL session.');
     if(!this.supportsAgentSql(source,input.write))throw unavailable();
-    // Recheck the raw profile: fields that the GUI model cannot represent must
-    // never be silently dropped when making a separate session.
     const generation=this.revision;
     const pinned=()=>this.running&&this.revision===generation;
     const check=async()=>{
       if(!pinned())throw unavailable();
       await authorize();
       if(!pinned())throw unavailable();
-      const raw=await this.#send('invoke',{window:'main',cmd:'db_sources',args:{}},10_000,false)
+      const raw=await this.#send('invoke',{cmd:'db_sources',args:{}},10_000,false)
         .catch(()=>{throw unavailable();});
       const matches=Array.isArray(raw)?raw.filter(item=>record(item)&&item.id===source.id):[];
-      if(!pinned()||matches.length!==1||!basicAgentProfile(matches[0],source))throw unavailable();
+      if(!pinned()||matches.length!==1||!matchesSavedProfile(matches[0],source))throw unavailable();
     };
     await check();
-    return executeInAgentProject((cmd,args,window,ms=10_000)=>{
+    return executeInAgentSession((cmd,args,ms=10_000)=>{
       if(!pinned())return Promise.reject(unavailable());
-      return this.#send('invoke',{window,cmd,args},ms,false);
+      return this.#send('invoke',{cmd,args},ms,false);
     },this.nextRequestId(),source,input,credentials,signal,check,
-    data=>list(data,statement),data=>list(data,outcome));
+    data=>list(data,statement),outcome);
   }
   get running(){return Boolean(this.#child);}
   get revision(){return this.#generation;}

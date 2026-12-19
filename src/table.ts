@@ -99,7 +99,7 @@ export async function openTable(options:TableOptions){
             count+=chunk.rows.length;
             progress.report({message:`${count.toLocaleString()} rows`});
             if(!chunk.hasMore)return true;
-            if(!chunk.rows.length)throw new Error('OpenIDEA returned an empty intermediate page.');
+            if(!chunk.rows.length)throw new Error('Database server returned an empty intermediate page.');
           }
           return false;
         }catch(error){
@@ -239,7 +239,7 @@ export async function openTable(options:TableOptions){
           if(disposed)return;
           options.beforeWrite?.();
           const affected=await db.tableCommand('db_apply_edits',{...target,edits});
-          if(affected!==edits.length)void vscode.window.showWarningMessage(`OpenIDEA reported ${String(affected)} affected row(s) for ${edits.length} staged row(s). Review the refreshed data.`);
+          if(affected!==edits.length)void vscode.window.showWarningMessage(`Database server reported ${String(affected)} affected row(s) for ${edits.length} staged row(s). Review the refreshed data.`);
           await load(page.offset);
         }finally{busy=false;}
       }

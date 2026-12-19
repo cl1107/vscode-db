@@ -38,10 +38,10 @@ test('catalog groups, distinguishes index vs constraint and opens Oracle routine
  assert.equal(visible,'CREATE OR REPLACE PACKAGE P AS END;');
  assert.deepEqual(calls.at(-1),{cmd:'db_object_ddl',args:{...scope,kind:'package',name:'P'}});
 });
-test('official SQLite object metadata and native trigger definition',{skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
+test('official SQLite object metadata and native trigger definition',{skip:!process.env.VSCODE_DB_SERVER_BINARY},async()=>{
  const path=await mkdtemp(join(tmpdir(),'vscode-db-objects-'));
  const file=join(path,'fixture.sqlite');
- const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(path,'engine')});
+ const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(path,'engine')});
  const source={id:'object-fixture',name:'Objects Fixture',driver:'sqlite',file,readOnly:true};
  try{
   execFileSync('sqlite3',[file,`CREATE TABLE parent(id INTEGER PRIMARY KEY);
@@ -85,10 +85,10 @@ for(const driver of ['mysql','oracle']){
  const port=process.env['VSCODE_DB_FIXTURE_'+upper+'_PORT'];
  const password=process.env['VSCODE_DB_FIXTURE_'+upper+'_PASSWORD'];
  test(`disposable ${driver==='mysql'?'MySQL':'Oracle'} object explorer: catalog folders and read-only definitions`,{
-  skip:!process.env.OPENIDEA_SERVER_BINARY||!port||!password,timeout:70_000,
+  skip:!process.env.VSCODE_DB_SERVER_BINARY||!port||!password,timeout:70_000,
  },async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-catalog-'));
-  const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'engine')});
+  const db=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'engine')});
   const oracle=driver==='oracle',schema=oracle?'VSCODE_FIXTURE':'vscode_db_fixture';
   const source={id:'fixture-catalog',name:'CI Catalog',driver,host:'127.0.0.1',port:Number(port),database:oracle?'FREEPDB1':schema,
     user:oracle?schema:'vscode_fixture',ssl:'prefer',readOnly:false};

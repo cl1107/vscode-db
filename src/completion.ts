@@ -6,8 +6,8 @@ type Resolve = (document:vscode.TextDocument)=>CompletionContext|undefined|Promi
 type Candidate = {label:string; kind:'keyword'|'schema'|'table'|'column'; detail?:string};
 type Column={name:string;dataType:string};
 type Table={schema:string;name:string;columns:Column[]};
-type Model={defaultSchema:string;tables:Table[]};
-type Entry={model?:Model;at:number;pending?:Promise<Model|undefined>};
+type Model={defaultSchema:string;tables:Table[];truncated?:boolean};
+type Entry={model?:Model;at:number;pending?:Promise<Model|undefined>;notifiedTruncated?:boolean};
 const keyword='SELECT FROM WHERE JOIN LEFT JOIN RIGHT JOIN INNER JOIN ON GROUP BY ORDER BY HAVING LIMIT OFFSET FETCH DISTINCT AS UNION UNION ALL WITH AND OR NOT IN EXISTS IS NULL IS NOT NULL INSERT INTO VALUES UPDATE SET DELETE FROM CREATE TABLE ALTER TABLE DROP TABLE COMMIT ROLLBACK CASE WHEN THEN ELSE END ASC DESC COUNT SUM AVG MIN MAX'.split(' ');
 const stopWords=new Set('FROM JOIN LEFT RIGHT INNER FULL CROSS OUTER ON WHERE GROUP ORDER HAVING LIMIT OFFSET FETCH UNION INTERSECT EXCEPT SELECT SET RETURNING VALUES USING WINDOW QUALIFY FOR AS'.split(' '));
 const isRecord=(x:unknown):x is Record<string,unknown>=>typeof x==='object'&&x!==null&&!Array.isArray(x);
@@ -18,7 +18,7 @@ function parse(value:unknown):Model|undefined{
     if(!isRecord(t)||typeof t.schema!=='string'||typeof t.name!=='string'||!Array.isArray(t.columns))continue;
     tables.push({schema:t.schema,name:t.name,columns:t.columns.flatMap(c=>isRecord(c)&&typeof c.name==='string'&&typeof c.dataType==='string'?[{name:c.name,dataType:c.dataType}]:[])});
   }
-  return {defaultSchema:value.defaultSchema,tables};
+  return {defaultSchema:value.defaultSchema,tables,...(value.truncated===true?{truncated:true}:{})};
 }
 const tokenize=/--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[(?:\]\]|[^\]])*\]|[\p{L}_$#][\p{L}\p{N}_$#]*|[.;(),]/gu;
 type Token={raw:string;start:number;end:number};
@@ -88,7 +88,11 @@ function quoteName(value:string,driver?:Source['driver']){
   return quote+value.split(quote).join(quote+quote)+quote;
 }
 const kinds={keyword:14,schema:9,table:6,column:4};
-export function registerSqlCompletion(context:vscode.ExtensionContext,resolve:Resolve) {
+export function registerSqlCompletion(
+  context:vscode.ExtensionContext,
+  resolve:Resolve,
+  onTruncated?:(source:Source,tableCount:number)=>void
+) {
   const caches=new WeakMap<Sidecar,Map<string,Entry>>();
   const provider:vscode.CompletionItemProvider={
     async provideCompletionItems(document,position,token){
@@ -108,7 +112,20 @@ export function registerSqlCompletion(context:vscode.ExtensionContext,resolve:Re
           const target=entry;
           target.at=Date.now();
           target.pending=bound.engine.completionData({id:bound.source.id}).then(parse,()=>undefined)
-            .then(value=>{if(value)target.model=value;return target.model;})
+            .then(value=>{
+              if(value){
+                target.model=value;
+                if(value.truncated&&!target.notifiedTruncated){
+                  target.notifiedTruncated=true;
+                  onTruncated?.(bound.source,value.tables.length);
+                  vscode.window.setStatusBarMessage?.(
+                    `$(warning) VS Code DB: SQL completion metadata for ${bound.source.name} was truncated to safe limits (${value.tables.length} tables loaded).`,
+                    8_000
+                  );
+                }
+              }
+              return target.model;
+            })
             .finally(()=>{target.pending=undefined;});
         }
         if(!model&&entry.pending){

@@ -227,8 +227,8 @@ test('grid copy supports TSV, header, CSV, One-Row, Rows as TSV/CSV, SQL INSERT/
   assert.equal(stats.max,20);
 });
 
-const binary=process.env.OPENIDEA_SERVER_BINARY;
-test('official OpenIDEA sidecar: explain plan, ER completion graph, schema compare, folders, and history clear',{skip:!binary},async()=>{
+const binary=process.env.VSCODE_DB_SERVER_BINARY;
+test('native .NET 11 server: explain plan, ER completion graph, schema compare, folders, and history clear',{skip:!binary},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-features-'));
   const dbA=join(dir,'a.sqlite');
   const dbB=join(dir,'b.sqlite');

@@ -37,11 +37,11 @@ test('transport guard accepts split frames and rejects oversized lengths before 
   assert.match((await error)[0].message,/safe size limit/);
 });
 
-test('official sidecar captures SQL only once, reports both row and cell caps, and exposes stored history', {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:25_000},async()=>{
+test('native .NET 11 server captures SQL only once, reports both row and cell caps, and exposes stored history', {skip:!process.env.VSCODE_DB_SERVER_BINARY,timeout:25_000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-result-test-'));
   const file=join(dir,'fixture.sqlite');
   execFileSync('sqlite3',[file,'CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1),(2),(3),(4),(5);']);
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'state')});
   const source={id:'snapshot-sqlite',name:'Snapshot fixture',driver:'sqlite',file,readOnly:false};
   const text="UPDATE items SET id=id+10; SELECT id, printf('%0600d',id) AS long_text FROM items ORDER BY id;";
   try{
@@ -194,11 +194,11 @@ test('SELECT edit targets require direct projections from one base table',()=>{
 });
 
 test('SELECT edits persist by the original composite primary key and keep stale edits staged',
-  {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:15_000},async()=>{
+  {skip:!process.env.VSCODE_DB_SERVER_BINARY,timeout:15_000},async()=>{
     const fixture=await mkdtemp(join(tmpdir(),'vscode-db-result-edits-'));
     const {view,panels,getState,until}=workbenchFixture(fixture);
     const file=join(fixture,'data.sqlite');
-    const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(fixture,'state')});
+    const db=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(fixture,'state')});
     const source={id:'result-edit',name:'Result edit fixture',driver:'sqlite',file,readOnly:false};
     const query=text=>db.query({id:source.id,text,from:0,to:text.length,maxRows:2,capture:{rows:20,cellUnits:512}});
     const sql='SELECT p.id AS row_id, p.tenant, p.name FROM people p ORDER BY p.tenant';
@@ -254,11 +254,11 @@ test('SELECT edits persist by the original composite primary key and keep stale 
 );
 
 test('SQL Results validates JSON and submits updates, deletes and inserts in one transaction',
-  {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:15_000},async()=>{
+  {skip:!process.env.VSCODE_DB_SERVER_BINARY,timeout:15_000},async()=>{
     const fixture=await mkdtemp(join(tmpdir(),'vscode-db-result-rows-'));
     const {view,panels,getState}=workbenchFixture(fixture);
     const file=join(fixture,'data.sqlite');
-    const db=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(fixture,'state')});
+    const db=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(fixture,'state')});
     const source={id:'json-edit',name:'Result rows',driver:'sqlite',file,readOnly:false};
     const sql='SELECT id, payload, note FROM items ORDER BY id';
     const query=()=>db.query({id:source.id,text:sql,from:0,to:sql.length,maxRows:10,capture:{rows:10,cellUnits:512}});

@@ -89,13 +89,13 @@ test('packaged CLI and MCP go through the same policy and socket', {
 });
 
 test('agent catalog reads a disposable SQLite fixture through the real pinned Sidecar', {
-  skip:!process.env.OPENIDEA_SERVER_BINARY,
+  skip:!process.env.VSCODE_DB_SERVER_BINARY,
   timeout:40_000,
 },async()=>{
   const {Sidecar}=require('../dist/sidecar.js');
   const root=await mkdtemp(join(tmpdir(),'vscdb-agent-sqlite-'));
   const file=join(root,'fixture.sqlite');
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(root,'state')});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(root,'state')});
   try{
     const {DatabaseSync}=require('node:sqlite');
     const fixture=new DatabaseSync(file);

@@ -122,17 +122,17 @@ function parseDraft(value:unknown,id:string):{source:Source;password?:string;ssh
   const rawPort=get('port').trim(),port=Number(rawPort);
   if(!database&&serverDriver!=='clickhouse')throw new Error('Enter a database name or Oracle connection identifier.');
   if(!user&&serverDriver!=='clickhouse')throw new Error('Enter a database username.');
-  const needsHost=serverDriver!=='oracle'||mode==='service';
+  const needsHost=serverDriver!=='oracle'||mode==='service'||mode==='sid';
   if(needsHost&&(!host||!/^[0-9]+$/.test(rawPort)||port<1||port>65535))
     throw new Error('Enter a database host and a port between 1 and 65535.');
   if(serverDriver==='oracle'){
-    if(mode!=='service'&&mode!=='alias'&&mode!=='descriptor'&&mode!=='ezconnect')throw new Error('Choose an Oracle connection type.');
+    if(mode!=='service'&&mode!=='sid'&&mode!=='alias'&&mode!=='descriptor'&&mode!=='ezconnect')throw new Error('Choose an Oracle connection type.');
     if(mode==='descriptor'&&!database.startsWith('('))throw new Error('Enter a full Oracle TNS descriptor.');
     if(mode==='ezconnect'&&!database.includes('/'))throw new Error('Enter an Easy Connect address such as host:1521/service.');
-    if((mode==='service'||mode==='alias')&&(database.includes('/')||database.startsWith('(')))throw new Error('Choose Easy Connect or TNS Descriptor for this address.');
+    if((mode==='service'||mode==='sid'||mode==='alias')&&(database.includes('/')||database.startsWith('(')))throw new Error('Choose Easy Connect or TNS Descriptor for this address.');
     if(/\(\s*(?:password|access_token)\s*=/i.test(database))throw new Error('Enter credentials in the password field, not in the Oracle descriptor.');
   }
-  const endpoint=serverDriver==='oracle'?oracleEndpoint(database,mode==='alias'?'alias':'service',host,port):{host,port,database:database||'default'};
+  const endpoint=serverDriver==='oracle'?oracleEndpoint(database,mode==='alias'?'alias':mode==='sid'?'sid':'service',host,port):{host,port,database:database||'default'};
   const ssl=get('ssl')==='verifyFull'?'verifyFull':'prefer';
   const password=get('password');
   let ssh:Ssh|undefined;

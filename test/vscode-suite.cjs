@@ -9,7 +9,11 @@ exports.run=async()=>{
   const config=vscode.workspace.getConfiguration('vscode-db');
   let db;
   try{
-    await config.update('serverPath',process.env.OPENIDEA_SERVER_BINARY,vscode.ConfigurationTarget.Global);
+    if(process.env.VSCODE_DB_SERVER_BINARY){
+      await config.update('serverPath',process.env.VSCODE_DB_SERVER_BINARY,vscode.ConfigurationTarget.Global);
+    }else{
+      await config.update('serverPath','',vscode.ConfigurationTarget.Global);
+    }
     const ext=vscode.extensions.getExtension('cl1107.vscode-db');
     assert.ok(ext);
     const api=await ext.activate();

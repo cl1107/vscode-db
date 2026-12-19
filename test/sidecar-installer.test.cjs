@@ -63,54 +63,56 @@ function createMemoryFetch(routes) {
   };
 }
 
-test('resolvePlatformTarget maps supported macOS/Linux platforms and explains unsupported ones', () => {
-  const macArm = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '0.1.57'});
+test('resolvePlatformTarget maps supported macOS/Linux/Windows platforms and explains unsupported ones', () => {
+  const macArm = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '1.0.0'});
   assert.equal(macArm.supported, true);
   assert.equal(macArm.os, 'macos');
   assert.equal(macArm.arch, 'aarch64');
-  assert.equal(macArm.asset, 'openidea-server-macos-aarch64.gz');
+  assert.equal(macArm.asset, 'vscode-db-server-macos-aarch64.gz');
 
-  const linuxX64 = resolvePlatformTarget({platform: 'linux', arch: 'x64', version: '0.1.57'});
+  const linuxX64 = resolvePlatformTarget({platform: 'linux', arch: 'x64', version: '1.0.0'});
   assert.equal(linuxX64.supported, true);
   assert.equal(linuxX64.os, 'linux');
   assert.equal(linuxX64.arch, 'x86_64');
-  assert.equal(linuxX64.asset, 'openidea-server-linux-x86_64.gz');
+  assert.equal(linuxX64.asset, 'vscode-db-server-linux-x86_64.gz');
 
-  const win = resolvePlatformTarget({platform: 'win32', arch: 'x64', version: '0.1.57'});
-  assert.equal(win.supported, false);
-  assert.match(win.reason, /Windows/i);
-  assert.match(win.reason, /WSL/i);
+  const win = resolvePlatformTarget({platform: 'win32', arch: 'x64', version: '1.0.0'});
+  assert.equal(win.supported, true);
+  assert.equal(win.os, 'windows');
+  assert.equal(win.arch, 'x86_64');
+  assert.equal(win.binaryName, 'vscode-db-server.exe');
+  assert.equal(win.asset, 'vscode-db-server-windows-x86_64.gz');
 
-  const badArch = resolvePlatformTarget({platform: 'linux', arch: 's390x', version: '0.1.57'});
+  const badArch = resolvePlatformTarget({platform: 'linux', arch: 's390x', version: '1.0.0'});
   assert.equal(badArch.supported, false);
   assert.match(badArch.reason, /s390x/);
 });
 
 test('buildDownloadUrls supports default GitHub, mirror prefix, {url} template, and rejects insecure http', () => {
-  const target = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '0.1.57'});
+  const target = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '1.0.0'});
   assert.equal(target.supported, true);
 
-  const def = buildDownloadUrls({version: '0.1.57', target});
-  assert.equal(def.assetUrl, 'https://github.com/l0ng-ai/openidea/releases/download/v0.1.57/openidea-server-macos-aarch64.gz');
+  const def = buildDownloadUrls({version: '1.0.0', target});
+  assert.equal(def.assetUrl, 'https://github.com/cl1107/vscode-db/releases/download/v1.0.0/vscode-db-server-macos-aarch64.gz');
   assert.equal(def.checksumUrl, `${def.assetUrl}.sha256`);
 
-  const prefix = buildDownloadUrls({version: '0.1.57', target, mirrorBaseUrl: 'https://mirror.example.com/openidea/'});
-  assert.equal(prefix.assetUrl, 'https://mirror.example.com/openidea/openidea-server-macos-aarch64.gz');
-  assert.equal(prefix.checksumUrl, 'https://mirror.example.com/openidea/openidea-server-macos-aarch64.gz.sha256');
+  const prefix = buildDownloadUrls({version: '1.0.0', target, mirrorBaseUrl: 'https://mirror.example.com/vscode-db/'});
+  assert.equal(prefix.assetUrl, 'https://mirror.example.com/vscode-db/vscode-db-server-macos-aarch64.gz');
+  assert.equal(prefix.checksumUrl, 'https://mirror.example.com/vscode-db/vscode-db-server-macos-aarch64.gz.sha256');
 
-  const tmpl = buildDownloadUrls({version: '0.1.57', target, mirrorBaseUrl: 'https://ghproxy.example.com/{url}'});
+  const tmpl = buildDownloadUrls({version: '1.0.0', target, mirrorBaseUrl: 'https://ghproxy.example.com/{url}'});
   assert.equal(tmpl.assetUrl, `https://ghproxy.example.com/${def.assetUrl}`);
   assert.equal(tmpl.checksumUrl, `https://ghproxy.example.com/${def.checksumUrl}`);
 
   assert.throws(
-    () => buildDownloadUrls({version: '0.1.57', target, mirrorBaseUrl: 'http://example.com/mirror'}),
+    () => buildDownloadUrls({version: '1.0.0', target, mirrorBaseUrl: 'http://example.com/mirror'}),
     err => err instanceof SidecarInstallError && err.code === 'invalid-mirror'
   );
 });
 
 test('parseSha256 extracts digest and rejects malformed content', () => {
   const hash = 'a'.repeat(64);
-  assert.equal(parseSha256(`${hash.toUpperCase()}  openidea-server-macos-aarch64.gz\n`), hash);
+  assert.equal(parseSha256(`${hash.toUpperCase()}  vscode-db-server-macos-aarch64.gz\n`), hash);
   assert.throws(
     () => parseSha256('not-a-valid-sha256'),
     err => err instanceof SidecarInstallError && err.code === 'checksum'
@@ -178,13 +180,13 @@ test('findExistingSidecar follows configured > bundled > storage > legacy preced
 
 test('downloadSidecar verifies SHA-256, extracts gzip, sets executable mode, and cleans temp dir', async () => {
   await withTempDir(async dir => {
-    const payload = Buffer.from('#!/bin/sh\necho openidea-server-0.1.57\n', 'utf8');
+    const payload = Buffer.from('#!/bin/sh\necho vscode-db-server-1.0.0\n', 'utf8');
     const archive = gzipSync(payload);
     const sha = createHash('sha256').update(archive).digest('hex');
     const target = resolvePlatformTarget({platform: 'darwin', arch: 'arm64', version: '0.1.57'});
     assert.equal(target.supported, true);
 
-    const baseUrl = 'https://mirror.example.com/openidea';
+    const baseUrl = 'https://mirror.example.com/vscode-db';
     const fetchImpl = createMemoryFetch({
       [`${baseUrl}/${target.checksumAsset}`]: {body: `${sha}  ${target.asset}\n`},
       [`${baseUrl}/${target.asset}`]: {body: archive}
@@ -214,7 +216,7 @@ test('downloadSidecar verifies SHA-256, extracts gzip, sets executable mode, and
 
     // Temp directory cleaned up
     const entries = await readdir(join(targetPath, '..'));
-    assert.deepEqual(entries, ['openidea-server']);
+    assert.deepEqual(entries, ['vscode-db-server']);
 
     // Subsequent lookup finds the downloaded binary
     const resolved = await findExistingSidecar({
@@ -240,7 +242,7 @@ test('downloadSidecar fails cleanly on checksum mismatch, HTTP 404, and cancella
       [`${baseUrl}/bad-sha/${target.asset}`]: {body: archive}
     });
 
-    const targetPath = join(dir, 'bin', 'openidea-server');
+    const targetPath = join(dir, 'bin', 'vscode-db-server');
 
     await assert.rejects(
       () => downloadSidecar({version: '0.1.57', targetPath, target, mirrorBaseUrl: `${baseUrl}/bad-sha`, fetchImpl}),
@@ -269,14 +271,14 @@ test('SidecarProvisioner deduplicates concurrent download calls', async () => {
   const work = () => provisioner.runSingleFlight(async () => {
     calls += 1;
     await new Promise(resolve => setTimeout(resolve, 30));
-    return '/tmp/openidea-server';
+    return '/tmp/vscode-db-server';
   });
 
   const [a, b, c] = await Promise.all([work(), work(), work()]);
   assert.equal(calls, 1);
-  assert.equal(a, '/tmp/openidea-server');
-  assert.equal(b, '/tmp/openidea-server');
-  assert.equal(c, '/tmp/openidea-server');
+  assert.equal(a, '/tmp/vscode-db-server');
+  assert.equal(b, '/tmp/vscode-db-server');
+  assert.equal(c, '/tmp/vscode-db-server');
 });
 
 test('Sidecar accepts an async binary resolver callback', async () => {
@@ -284,7 +286,7 @@ test('Sidecar accepts an async binary resolver callback', async () => {
   const engine = new Sidecar({
     binary: async () => {
       resolvedCount += 1;
-      return '/nonexistent/openidea-server';
+      return '/nonexistent/vscode-db-server';
     },
     storage: '/nonexistent'
   });

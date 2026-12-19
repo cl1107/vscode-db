@@ -1,5 +1,9 @@
 node_modules/
 dist/
+bin/
+artifacts/
 *.vsix
 .DS_Store
 .vscode-test/
+server/**/bin/
+server/**/obj/

@@ -1,12 +1,16 @@
 .github/**
 .vscode/**
 .gitignore
+artifacts/**
 src/**
 test/**
 scripts/**
+server/**
 tsconfig.json
 build.mjs
 package-lock.json
+pnpm-lock.yaml
+pnpm-workspace.yaml
 node_modules/**
 dist/sidecar.js
 dist/result-model.js

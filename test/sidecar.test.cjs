@@ -10,20 +10,22 @@ test('Oracle endpoint fields match the pinned sidecar contract',()=>{
   const descriptor='(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example)(PORT=1521)))(CONNECT_DATA=(SERVICE_NAME=sample)))';
   assert.equal(oracleEndpoint(descriptor,'service').database,descriptor);
   assert.deepEqual(oracleEndpoint('SAMPLE_TNS','alias'),{host:'',port:1521,database:'SAMPLE_TNS'});
+  assert.deepEqual(oracleEndpoint('ORCL','sid','db.example',1521),{host:'db.example',port:1521,database:'sid:ORCL'});
+  assert.deepEqual(oracleEndpoint('sid:ORCL','sid','db.example',1522),{host:'db.example',port:1522,database:'sid:ORCL'});
   assert.deepEqual(oracleEndpoint('//db.example:1522/service','service'),{host:'db.example',port:1522,database:'service'});
   assert.deepEqual(oracleEndpoint('service','service','db.example'),{host:'db.example',port:1521,database:'service'});
   assert.throws(()=>oracleEndpoint('//db.example:99999/service','service'),/Invalid Oracle port/);
 });
 test('a missing executable reports a recoverable setup error',async()=>{
-  const engine=new Sidecar({binary:'/nonexistent/openidea-server',storage:'/nonexistent'});
+  const engine=new Sidecar({binary:'/nonexistent/vscode-db-server',storage:'/nonexistent'});
   await assert.rejects(engine.start(),/missing or not executable/);
   assert.equal(engine.running,false);
 });
-test('official OpenIDEA: save, connect, browse, query, limit, read-only, restart and remove', {skip:!process.env.OPENIDEA_SERVER_BINARY},async()=>{
+test('native .NET 11 server: save, connect, browse, query, limit, read-only, restart and remove', {skip:!process.env.VSCODE_DB_SERVER_BINARY},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-fixture-'));
   const file=join(dir,'fixture.sqlite');
   execFileSync('sqlite3',[file,"CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES(1,'one'),(2,'two');"]);
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'state')});
   const source={id:'fixture-sqlite',name:'Fixture',driver:'sqlite',file,readOnly:true};
   const query=(text,maxRows=20,from=0,to=text.length)=>engine.query({id:source.id,text,from,to,maxRows});
   try{
@@ -56,7 +58,7 @@ test('official OpenIDEA: save, connect, browse, query, limit, read-only, restart
     assert.deepEqual(await engine.sources(),[source]);
     await engine.removeSource(source.id);
     assert.deepEqual(await engine.sources(),[]);
-    const stored=await readFile(join(dir,'state','project','.openidea','data-sources.toml'),'utf8').catch(()=> '');
+    const stored=await readFile(join(dir,'state','server-state','data-sources.json'),'utf8').catch(()=> '');
     assert.ok(!stored.includes('Fixture'));
   }finally{
     engine.dispose();
@@ -65,11 +67,11 @@ test('official OpenIDEA: save, connect, browse, query, limit, read-only, restart
   }
 });
 
-test('official OpenIDEA: SQLite manual transactions commit and roll back; cancellation interrupts an active query', {skip:!process.env.OPENIDEA_SERVER_BINARY,timeout:30_000},async()=>{
+test('native .NET 11 server: SQLite manual transactions commit and roll back; cancellation interrupts an active query', {skip:!process.env.VSCODE_DB_SERVER_BINARY,timeout:30_000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-tx-'));
   const file=join(dir,'fixture.sqlite');
   execFileSync('sqlite3',[file,'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);']);
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'state')});
   const source={id:'transaction-sqlite',name:'Transaction fixture',driver:'sqlite',file,readOnly:false};
   const query=(text,signal)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10},signal);
   const externalRows=()=>execFileSync('sqlite3',[file,'SELECT COUNT(*) FROM items;'],{encoding:'utf8'}).trim();
@@ -103,9 +105,9 @@ test('official OpenIDEA: SQLite manual transactions commit and roll back; cancel
   }
 });
 
-test('disposable MySQL: validates credentials, browses metadata, and queries through the official sidecar', {skip:!process.env.OPENIDEA_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_MYSQL_PORT,timeout:45_000},async()=>{
+test('disposable MySQL: validates credentials, browses metadata, and queries through vscode-db-server', {skip:!process.env.VSCODE_DB_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_MYSQL_PORT,timeout:45_000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-mysql-'));
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state')});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'state')});
   const source={id:'fixture-mysql',name:'Disposable MySQL',driver:'mysql',host:'127.0.0.1',port:Number(process.env.VSCODE_DB_FIXTURE_MYSQL_PORT),database:'vscode_db_fixture',user:'vscode_fixture',ssl:'prefer',readOnly:false};
   const pass=process.env.VSCODE_DB_FIXTURE_MYSQL_PASSWORD;
   const query=(text)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10,schema:source.database});
@@ -128,12 +130,12 @@ test('disposable MySQL: validates credentials, browses metadata, and queries thr
   }
 });
 
-test('disposable Oracle: service name, ADDRESS_LIST descriptor, TNS alias, query and metadata', {skip:!process.env.OPENIDEA_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_ORACLE_PORT,timeout:70_000},async()=>{
+test('disposable Oracle: service name, ADDRESS_LIST descriptor, TNS alias, query and metadata', {skip:!process.env.VSCODE_DB_SERVER_BINARY||!process.env.VSCODE_DB_FIXTURE_ORACLE_PORT,timeout:70_000},async()=>{
   const dir=await mkdtemp(join(tmpdir(),'vscode-db-oracle-'));
   const port=Number(process.env.VSCODE_DB_FIXTURE_ORACLE_PORT);
   const descriptor=`(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=${port})))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))`;
   await writeFile(join(dir,'tnsnames.ora'),`DB_FIXTURE = ${descriptor}\n`);
-  const engine=new Sidecar({binary:process.env.OPENIDEA_SERVER_BINARY,storage:join(dir,'state'),tnsAdmin:dir});
+  const engine=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'state'),tnsAdmin:dir});
   const source={id:'fixture-oracle',name:'Disposable Oracle',driver:'oracle',host:'127.0.0.1',port,database:'FREEPDB1',user:'VSCODE_FIXTURE',ssl:'prefer',readOnly:false};
   const pass=process.env.VSCODE_DB_FIXTURE_ORACLE_PASSWORD;
   const query=(text)=>engine.query({id:source.id,text,from:0,to:text.length,maxRows:10});

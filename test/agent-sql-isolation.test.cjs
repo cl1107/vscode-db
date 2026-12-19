@@ -5,7 +5,7 @@ const {join}=require('node:path');
 const {tmpdir}=require('node:os');
 const {test}=require('node:test');
 const {Sidecar}=require('../dist/sidecar.js');
-const binary=process.env.OPENIDEA_SERVER_BINARY;
+const binary=process.env.VSCODE_DB_SERVER_BINARY;
 
 const gui=(db,source,text)=>db.query({id:source.id,text,from:0,to:text.length,maxRows:10});
 async function guiOk(db,source,text){
