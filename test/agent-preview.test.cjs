@@ -104,7 +104,7 @@ test('agent catalog reads a disposable SQLite fixture through the real pinned Si
     const seed={id:'agent-fixture',name:'Agent Fixture',driver:'sqlite',file,readOnly:true};
     await engine.saveSource(seed);
     await engine.connect(seed);
-    const [source]=await engine.sources();
+    let [source]=await engine.sources();
     const key=await workspaceKey(root);
     const service=agentService(root,{
       root:()=>root,workspace:{has:id=>id===seed.id,defaultId:seed.id,schema:()=>undefined},
@@ -114,6 +114,21 @@ test('agent catalog reads a disposable SQLite fixture through the real pinned Si
       new AbortController().signal,key);
     assert.deepEqual(result.columns.map(c=>c.name),['id','name']);
     assert.doesNotMatch(JSON.stringify(result),/private-default/);
+
+    const peer=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(root,'state')});
+    try {
+      const other=join(root,'other.sqlite');
+      const next=new DatabaseSync(other);
+      try { next.exec('CREATE TABLE new_only(x)'); } finally { next.close(); }
+      await peer.saveSource({...source,file:other});
+      // Grant access to the new target while the first GUI still holds the old connection.
+      [source]=await engine.sources();
+      const tables=()=>service('tables',{connection:seed.id,schema:'main'},new AbortController().signal,key);
+      await assert.rejects(tables(),{code:'NOT_CONNECTED'});
+      await engine.disconnect(seed.id);
+      await engine.connect(source);
+      assert.deepEqual((await tables()).tables.map(t=>t.name),['new_only']);
+    } finally { await peer.stop(); }
   }finally{
     await engine.stop();
     await rm(root,{recursive:true,force:true});

@@ -72,6 +72,10 @@ public sealed class AgentSessionRunner
                 "READ_ONLY_UNSUPPORTED",
                 $"Driver '{req.Source.Driver}' does not provide database-enforced read-only sessions.");
         }
+        if (!provider.SupportsSingleAgentStatement)
+            throw new StructuredError("SQL_UNSUPPORTED", "Single-statement execution cannot be guaranteed for this driver.");
+        var schema = string.IsNullOrWhiteSpace(req.Schema) ? req.Source.Options?.DefaultSchema : req.Schema;
+        if (!string.IsNullOrWhiteSpace(schema)) ManagedSession.ValidateSchema(req.Source, schema);
         var limit = Math.Clamp(req.Limit, 1, 100);
         var cellLimit = Math.Clamp(req.CellLimit, 64, 4096);
         var timeout = Math.Clamp(req.TimeoutSeconds, 1, 120);
@@ -85,6 +89,7 @@ public sealed class AgentSessionRunner
 
         try
         {
+            ct.ThrowIfCancellationRequested();
             tunnel = _tunnels.OpenTunnel(req.Source, req.SshSecret);
             var ctx = new ConnectionContext(
                 req.Source,
@@ -102,11 +107,12 @@ public sealed class AgentSessionRunner
                 roTx = await provider.BeginReadOnlyTransactionAsync(conn, ct).ConfigureAwait(false);
             }
 
-            if (!string.IsNullOrWhiteSpace(req.Schema))
+            if (!string.IsNullOrWhiteSpace(schema))
             {
-                await provider.SetActiveSchemaAsync(conn, roTx, req.Schema, ct).ConfigureAwait(false);
+                await provider.SetActiveSchemaAsync(conn, roTx, schema, ct).ConfigureAwait(false);
             }
 
+            ct.ThrowIfCancellationRequested();
             var payload = await provider.ExecuteStatementAsync(
                 conn,
                 roTx,

@@ -24,6 +24,7 @@ public sealed class MySqlProvider : DbProviderBase
             Pooling = false,
             ConnectionTimeout = 15,
             DefaultCommandTimeout = 120,
+            TreatTinyAsBoolean = false,
             AllowUserVariables = true
         };
 
@@ -78,18 +79,21 @@ public sealed class MySqlProvider : DbProviderBase
         }).ToList();
     }
 
-    public override async Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
+    public override Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
+        => ReadDetailsAsync(conn, null, schema, table, ct);
+
+    protected override async Task<TableDetails> ReadDetailsAsync(DbConnection conn, DbTransaction? tx, string schema, string table, CancellationToken ct)
     {
-        var tblRows = await QueryRowsAsync(conn,
-            "SELECT TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table;",
+        var tblRows = await QueryRowsAsync(conn, tx,
+            "SELECT TABLE_COMMENT, ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table;",
             ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
         var comment = tblRows.FirstOrDefault()?.GetValueOrDefault("TABLE_COMMENT");
         if (string.IsNullOrEmpty(comment)) comment = null;
 
-        var colRows = await QueryRowsAsync(conn,
+        var colRows = await QueryRowsAsync(conn, tx,
             """
             SELECT COLUMN_NAME AS name, COLUMN_TYPE AS data_type, IS_NULLABLE AS nullable,
-                   COLUMN_DEFAULT AS col_default, COLUMN_KEY AS col_key, COLUMN_COMMENT AS col_comment
+                   COLUMN_DEFAULT AS col_default, EXTRA AS extra, COLUMN_COMMENT AS col_comment
             FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table
             ORDER BY ORDINAL_POSITION;
@@ -101,13 +105,14 @@ public sealed class MySqlProvider : DbProviderBase
             DataType = r.GetValueOrDefault("data_type") ?? "",
             Nullable = string.Equals(r.GetValueOrDefault("nullable"), "YES", StringComparison.OrdinalIgnoreCase),
             Default = r.GetValueOrDefault("col_default"),
-            PrimaryKey = string.Equals(r.GetValueOrDefault("col_key"), "PRI", StringComparison.OrdinalIgnoreCase),
+            Generated = r.GetValueOrDefault("extra")?.Contains(" GENERATED", StringComparison.OrdinalIgnoreCase) == true,
             Comment = string.IsNullOrEmpty(r.GetValueOrDefault("col_comment")) ? null : r["col_comment"]
         }).ToList();
 
-        var idxRows = await QueryRowsAsync(conn,
+        var idxRows = await QueryRowsAsync(conn, tx,
             """
-            SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, COLUMN_NAME AS col_name, SEQ_IN_INDEX AS seq
+            SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, COLUMN_NAME AS col_name, SEQ_IN_INDEX AS seq,
+                   CASE WHEN SUB_PART IS NULL THEN 0 ELSE 1 END AS has_prefix
             FROM information_schema.STATISTICS
             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table
             ORDER BY INDEX_NAME, SEQ_IN_INDEX;
@@ -123,12 +128,13 @@ public sealed class MySqlProvider : DbProviderBase
                 {
                     Name = name,
                     Unique = unique,
+                    Incomplete = g.Any(r => r.GetValueOrDefault("has_prefix") == "1" || string.IsNullOrEmpty(r.GetValueOrDefault("col_name"))),
                     Columns = g.Select(r => r.GetValueOrDefault("col_name") ?? "").ToList(),
                     Key = name == "PRIMARY" ? "primary" : unique ? "unique" : null
                 };
             }).ToList();
 
-        var fkRows = await QueryRowsAsync(conn,
+        var fkRows = await QueryRowsAsync(conn, tx,
             """
             SELECT CONSTRAINT_NAME AS name, COLUMN_NAME AS col_name,
                    REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table,
@@ -150,7 +156,7 @@ public sealed class MySqlProvider : DbProviderBase
                 RefColumns = g.Select(r => r.GetValueOrDefault("ref_col") ?? "").ToList()
             }).ToList();
 
-        var trigRows = await QueryRowsAsync(conn,
+        var trigRows = await QueryRowsAsync(conn, tx,
             """
             SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS events
             FROM information_schema.TRIGGERS
@@ -165,10 +171,15 @@ public sealed class MySqlProvider : DbProviderBase
             Events = r.GetValueOrDefault("events") ?? ""
         }).ToList();
 
+        // COLUMN_KEY can report PRI for a NOT NULL unique index even without a PRIMARY constraint.
+        var primary = indexes.FirstOrDefault(i => i.Key == "primary");
+        var engine = tblRows.Count == 1 && tblRows[0].GetValueOrDefault("TABLE_TYPE") == "BASE TABLE"
+            ? tblRows[0].GetValueOrDefault("ENGINE") : null;
         return new TableDetails
         {
+            Engine = engine,
             Comment = comment,
-            Columns = columns,
+            Columns = columns.Select(c => c with { PrimaryKey = primary?.Columns.Contains(c.Name) == true }).ToList(),
             Indexes = indexes,
             ForeignKeys = foreignKeys,
             Triggers = triggers

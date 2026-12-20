@@ -249,10 +249,10 @@ export function activate(context:vscode.ExtensionContext) {
       else if(choice==='Show Log')log.show(false);
     });
   };
-  const newSidecar=(storage:string,workspaceStorage?:string)=>{
+  const newSidecar=(storage:string,workspaceStorage?:string,installed?:string)=>{
     if(!vscode.workspace.isTrusted)throw new Error('VS Code DB is unavailable in Restricted Mode.');
     return new Sidecar({
-      binary:()=>ensureSidecarBinary(),
+      binary:installed??(()=>ensureSidecarBinary()),
       storage,workspaceStorage,
       tnsAdmin:settings().get<string>('oracleTnsAdmin')?.trim()
     });
@@ -263,6 +263,20 @@ export function activate(context:vscode.ExtensionContext) {
   const password=(source:Source)=>source.driver==='sqlite'?Promise.resolve(undefined):context.secrets.get(secretKey(source.id));
   const sshSecret=(source:Source)=>sshNeedsSecret(source)?context.secrets.get(sshSecretKey(source.id)):Promise.resolve(undefined);
 
+  const withSshTrust=async <T>(db:Sidecar,source:Source,attempt:()=>Promise<T>):Promise<T>=>{
+    try{return await attempt();}catch(error){
+      const data=error instanceof Error&&'data' in error?error.data:undefined;
+      if(!data||typeof data!=='object'||!('code' in data)||data.code!=='SSH_HOST_UNTRUSTED'||
+          !('fingerprint' in data)||typeof data.fingerprint!=='string')throw error;
+      const trust=await vscode.window.showWarningMessage(
+        'Trust and record the unknown SSH host key for “'+source.name+'”?',
+        {modal:true,detail:errorText(error)},'Trust Host Key'
+      );
+      if(trust!=='Trust Host Key')throw error;
+      await db.trustSshHost(source,data.fingerprint);
+      return attempt();
+    }
+  };
   const runProbe=async <T>(fn:(probe:Sidecar)=>Promise<T>,secrets:(string|undefined)[]):Promise<T>=>{
     const temp=await mkdtemp(join(tmpdir(),'vscode-db-connection-'));
     let probe:Sidecar|undefined;
@@ -281,11 +295,11 @@ export function activate(context:vscode.ExtensionContext) {
   const testCandidate=async(source:Source,pass?:string,ssh?:string)=>{
     const secret=pass===undefined?await password(source):pass;
     const sshSec=ssh===undefined?await sshSecret(source):ssh;
-    return runProbe(probe=>probe.test(source,secret,sshSec),[secret,sshSec]);
+    return runProbe(probe=>withSshTrust(probe,source,()=>probe.test(source,secret,sshSec)),[secret,sshSec]);
   };
   const testTunnelCandidate=async(source:Source,ssh?:string)=>{
     const sshSec=ssh===undefined?await sshSecret(source):ssh;
-    return runProbe(probe=>probe.testTunnel(source,sshSec),[sshSec]);
+    return runProbe(probe=>withSshTrust(probe,source,()=>probe.testTunnel(source,sshSec)),[sshSec]);
   };
 
   const syncSources=async ()=>{
@@ -329,24 +343,7 @@ export function activate(context:vscode.ExtensionContext) {
     requireVisible(source.id);
     const pass=await password(source);
     const ssh=await sshSecret(source);
-    try{
-      await db.connect(source,pass,ssh);
-    }catch(error){
-      const msg=errorText(error);
-      if(/Unknown SSH host key/i.test(msg)){
-        const trust=await vscode.window.showWarningMessage(
-          `SSH host key for “${source.name}” is not in ~/.ssh/known_hosts. Trust and record this host key?`,
-          {modal:true},'Trust Host Key'
-        );
-        if(trust==='Trust Host Key'){
-          await db.trustSshHost(source.id);
-          await db.connect(source,pass,ssh);
-          log.info(source.name,'Trusted SSH host key and connected.');
-          return;
-        }
-      }
-      throw error;
-    }
+    await withSshTrust(db,source,()=>db.connect(source,pass,ssh));
   };
   const report=(error:unknown)=>{
     if(error instanceof SidecarInstallError){
@@ -700,7 +697,7 @@ export function activate(context:vscode.ExtensionContext) {
         if(sshNeedsSecret(candidate)&&ssh)await context.secrets.store(sshKey,ssh);
         else await context.secrets.delete(sshKey);
       }
-      try{await db.saveSource(candidate);}catch(error){
+      try{await db.saveSource(candidate,creating?null:source);}catch(error){
         if(changePass){if(oldPass!==undefined)await context.secrets.store(key,oldPass);else await context.secrets.delete(key);}
         if(changeSsh){if(oldSsh!==undefined)await context.secrets.store(sshKey,oldSsh);else await context.secrets.delete(sshKey);}
         throw error;
@@ -734,12 +731,13 @@ export function activate(context:vscode.ExtensionContext) {
     if(answer!=='Remove')return;
     const db=engine();
     await agent.revoke([source.id]);
-    await db.removeSource(source.id);
+    await db.removeSource(source.id,source);
     await context.secrets.delete(secretKey(source.id));
     await context.secrets.delete(sshSecretKey(source.id));
     if(cachedFolders.some(f=>f.sources.includes(source.id))){
-      cachedFolders=pruneSourceFromFolders(cachedFolders,source.id);
-      await db.saveSourceFolders(cachedFolders).catch(()=>{});
+      const current=await db.sourceFolders();
+      cachedFolders=pruneSourceFromFolders(current,source.id);
+      await db.saveSourceFolders(cachedFolders,current).catch(report);
     }
     await workspace.unlink([source.id]);
     await sql.forgetSources([source.id]);
@@ -762,7 +760,7 @@ export function activate(context:vscode.ExtensionContext) {
     const db=engine();
     const current=await db.sourceFolders();
     const next=addFolder(current,randomUUID(),name);
-    await db.saveSourceFolders(next);
+    await db.saveSourceFolders(next,current);
     cachedFolders=next;
     refresh.fire(undefined);
   });
@@ -771,8 +769,9 @@ export function activate(context:vscode.ExtensionContext) {
     const name=await vscode.window.showInputBox({title:'VS Code DB: Rename Folder',value:node.folder.name});
     if(!name||name.trim()===node.folder.name)return;
     const db=engine();
-    const next=renameFolder(await db.sourceFolders(),node.folder.id,name);
-    await db.saveSourceFolders(next);
+    const current=await db.sourceFolders();
+    const next=renameFolder(current,node.folder.id,name);
+    await db.saveSourceFolders(next,current);
     cachedFolders=next;
     refresh.fire(undefined);
   });
@@ -781,8 +780,9 @@ export function activate(context:vscode.ExtensionContext) {
     const answer=await vscode.window.showWarningMessage(`Delete folder “${node.folder.name}”? Connections inside will move back to the root.`,{modal:true},'Delete Folder');
     if(answer!=='Delete Folder')return;
     const db=engine();
-    const next=deleteFolder(await db.sourceFolders(),node.folder.id);
-    await db.saveSourceFolders(next);
+    const current=await db.sourceFolders();
+    const next=deleteFolder(current,node.folder.id);
+    await db.saveSourceFolders(next,current);
     cachedFolders=next;
     refresh.fire(undefined);
   });
@@ -798,7 +798,7 @@ export function activate(context:vscode.ExtensionContext) {
     const picked=await vscode.window.showQuickPick(choices,{title:`Move “${source.name}” to Folder`});
     if(!picked)return;
     const next=moveSourceToFolder(folders,source.id,picked.folderId);
-    await db.saveSourceFolders(next);
+    await db.saveSourceFolders(next,folders);
     cachedFolders=next;
     refresh.fire(undefined);
   });
@@ -850,6 +850,7 @@ export function activate(context:vscode.ExtensionContext) {
     return true;
   });
   register('installSidecar',async()=>{
+    if(activeQuery||manual.size)throw new Error('Finish active queries and manual transactions before reinstalling the server.');
     if(!vscode.workspace.isTrusted)throw new Error('VS Code DB is unavailable in Restricted Mode.');
     const configured=settings().get<string>('serverPath')?.trim();
     if(configured){
@@ -860,13 +861,14 @@ export function activate(context:vscode.ExtensionContext) {
       if(answer!=='Clear & Download')return false;
       await settings().update('serverPath','',vscode.ConfigurationTarget.Global);
     }
-    activeQuery?.abort();
+    if(activeQuery||manual.size)throw new Error('The server is busy. Finish active work first.');
     await sidecar?.stop();
     sidecar=undefined;
     schemaCache.invalidate();
     hydrateAttempted=false;
-    await ensureSidecarBinary({forceDownload:true,interactive:true});
-    await engine().start();
+    const installed=await ensureSidecarBinary({forceDownload:true,interactive:true});
+    sidecar=newSidecar(context.globalStorageUri.fsPath,context.storageUri?.fsPath,installed);
+    await sidecar.start();
     await syncSources();
     refresh.fire(undefined);
     updateBar();codeLens.refresh();
@@ -874,9 +876,10 @@ export function activate(context:vscode.ExtensionContext) {
     return true;
   });
   register('showOutput',()=>log.show(false));
-  register('refresh',()=>{schemaCache.invalidate();refresh.fire(undefined);});
+  register('refresh',()=>{sidecar?.invalidateCatalog();schemaCache.invalidate();refresh.fire(undefined);});
   register('refreshNode',node=>{
     if(node?.kind!=='source'&&node?.kind!=='schema'&&node?.kind!=='table')return;
+    sidecar?.invalidateCatalog();
     schemaCache.invalidate(node.source.id);
     refresh.fire(node);
   });

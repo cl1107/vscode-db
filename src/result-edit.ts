@@ -1,7 +1,6 @@
 import type {Driver,Grid,Sidecar,Source,TableDetails} from './sidecar';
-import {literalOrNull,qualifiedName,quoteIdent} from './dialect';
 import {tokenizeSql,type SqlToken} from './sql-tools';
-import {buildEdits,safeKeyType,type CellChange,type TableData} from './table-model';
+import {safeKeyType,type CellChange,type TableData} from './table-model';
 
 type Identifier={name:string;quoted:boolean};
 type Projection={column:Identifier;alias?:Identifier};
@@ -107,6 +106,10 @@ export function resultSelect(sql:string,driver:Driver):SelectTarget|undefined {
   return {schema,table,projection};
 }
 
+function matchType(type:string,driver:Driver):boolean {
+  return safeKeyType(type)||(driver==='mysql'&&/^(?:mediumint|tinytext|mediumtext|longtext|date|datetime|timestamp|year)\b/i.test(type));
+}
+
 function resultColumns(grid:Grid,select:SelectTarget,details:TableDetails,driver:Driver):TableData['columns'] {
   const projection=select.projection;
   if(projection!=='star'&&projection.length!==grid.columns.length)throw new Error('The result columns could not be matched to the table.');
@@ -119,14 +122,37 @@ function resultColumns(grid:Grid,select:SelectTarget,details:TableDetails,driver
     const matches=details.columns.filter(metadata=>sameName(metadata.name,name,driver));
     if(matches.length!==1)throw new Error('The result columns could not be matched to the table.');
     const [metadata]=matches;
-    return {name:metadata.name,typeName:metadata.dataType,primaryKey:metadata.primaryKey};
+    return {name:metadata.name,typeName:metadata.dataType,primaryKey:metadata.primaryKey,generated:metadata.generated};
   });
   if(new Set(columns.map(column=>column.name)).size!==columns.length)throw new Error('Select each table column only once to edit this result.');
-  const keys=details.columns.filter(column=>column.primaryKey);
-  if(!keys.length||!keys.every(key=>columns.some(column=>column.primaryKey&&column.name===key.name&&safeKeyType(column.typeName)))){
-    throw new Error('Include every supported primary key column in the SELECT to edit this result.');
+  const guarded=driver==='mysql'||driver==='sqlite';
+  if(driver==='mysql'&&details.engine?.toLowerCase()!=='innodb')
+    throw new Error('Saving a MySQL result requires a verified InnoDB base table.');
+  const primary=details.columns.filter(c=>c.primaryKey).map(c=>c.name);
+  const positions=new Map(columns.map((c,i)=>[c.name,i]));
+  const selected=(names:string[])=>names.length>0&&names.every(name=>{
+    const i=positions.get(name);
+    return i!==undefined&&matchType(columns[i].typeName,driver);
+  });
+  const mark=(names:string[]):TableData['columns']=>columns.map(c=>names.includes(c.name)?{...c,resultKey:'key'}:c);
+  if(selected(primary))return mark(primary);
+  if(guarded){
+    const unique=details.indexes.find(i=>i.unique&&!i.incomplete&&i.key!=='primary'&&selected(i.columns)&&
+      i.columns.every(name=>!details.columns.find(c=>c.name===name)!.nullable||
+        grid.rows.every(row=>row[positions.get(name)!]!==null)));
+    if(unique)return mark(unique.columns);
   }
-  return columns;
+  if(primary.length){
+    if(primary.some(name=>!columns.some(c=>c.name===name)))
+      throw new Error('Include every supported primary key column or a complete unique key in the SELECT.');
+    throw new Error('The primary key contains a type that cannot be matched safely.');
+  }
+  if(!guarded)throw new Error('This driver requires a supported primary key to edit results.');
+  if(projection!=='star'||columns.length!==details.columns.length)
+    throw new Error('No complete unique key is available. Select all columns with SELECT * from one base table.');
+  const unsupported=columns.find(c=>!matchType(c.typeName,driver));
+  if(unsupported)throw new Error('Cannot safely match the complete row because '+unsupported.name+' has type '+unsupported.typeName+'.');
+  return columns.map(c=>({...c,resultKey:'original'}));
 }
 
 export async function resultEditTarget(context:ResultEditContext,select:SelectTarget,grid:Grid) {
@@ -135,7 +161,7 @@ export async function resultEditTarget(context:ResultEditContext,select:SelectTa
   let schema=select.schema;
   if(!schema){
     if(driver==='sqlite')schema='main';
-    else if(driver==='mysql')schema=context.schema||source.database;
+    else if(driver==='mysql')schema=context.schema||source.options?.defaultSchema||source.database;
     else if(driver==='postgres'||driver==='oracle')schema=context.schema;
   }
   if(!schema)throw new Error('Qualify the table with its schema in the SELECT to edit this result.');
@@ -149,7 +175,7 @@ export async function resultEditTarget(context:ResultEditContext,select:SelectTa
 }
 
 export function resultValueType(type:string,driver:Driver){
-  if(safeKeyType(type))return true;
+  if(safeKeyType(type)||(driver==='mysql'&&/^(?:mediumint|tinytext|mediumtext|longtext)\b/i.test(type)))return true;
   if(driver==='postgres')return /^jsonb$/i.test(type);
   return (driver==='mysql'||driver==='sqlite')&&/^json$/i.test(type);
 }
@@ -161,60 +187,75 @@ function validateValue(type:string,value:string|null,driver:Driver){
 
 function editableValue(value:string|null,driver:Driver):boolean {
   return value===null||(!value.includes('\0')&&value.length<=65_536&&
-    ((driver!=='mysql'&&driver!=='postgres')||!value.includes('\\'))&&
+    (driver!=='postgres'||!value.includes('\\'))&&
     (driver!=='sqlServer'||/^[\x00-\x7f]*$/.test(value)));
 }
 
-export function resultEditCells(data:TableData,grid:Grid,driver:Driver): (string|null|false)[][] {
-  const cut=new Set(grid.cutCells.map(cell=>`${cell.row}:${cell.column}`));
-  const keys=data.columns.flatMap((column,index)=>column.primaryKey?[index]:[]);
-  return data.rows.map((row,index)=>{
-    const offset=data.offset+index;
-    const hasKey=keys.every(column=>row[column]!==null&&editableValue(row[column],driver)&&!cut.has(`${offset}:${column}`));
-    return row.map((value,column)=>hasKey&&!data.columns[column].primaryKey&&resultValueType(data.columns[column].typeName,driver)&&
-      editableValue(value,driver)&&!cut.has(`${offset}:${column}`)?value:false);
+function originalRow(data:TableData,row:TableData['rows'][number],driver:Driver){
+  return data.columns.flatMap((c,i)=>c.resultKey||resultValueType(c.typeName,driver)||matchType(c.typeName,driver)
+    ?[{column:c.name,value:row[i]}]:[]);
+}
+
+export function resultEditCells(data:TableData,grid:Grid,driver:Driver){
+  const cut=new Set(grid.cutCells.map(cell=>cell.row));
+  const full=data.columns.some(c=>c.resultKey==='original');
+  const seen=new Set<string>(),duplicates=new Set<string>();
+  if(full)for(const row of grid.rows){
+    const token=JSON.stringify(row);
+    if(seen.has(token))duplicates.add(token);
+    seen.add(token);
+  }
+  const reasons=data.rows.map((row,index)=>{
+    if(cut.has(data.offset+index))return 'This row contains truncated values. Increase the capture limit and rerun the SELECT.';
+    if(row.length!==data.columns.length||!originalRow(data,row,driver).every(k=>editableValue(k.value,driver)))
+      return 'The original row is incomplete or contains an unsupported value.';
+    if(data.columns.some((c,i)=>c.resultKey==='key'&&row[i]===null))return 'The row key contains NULL.';
+    if(full&&duplicates.has(JSON.stringify(row)))return 'Multiple rows have identical original values. This row cannot be identified safely.';
   });
+  const cells=data.rows.map((row,index)=>row.map((value,i):string|null|false=>{
+    const c=data.columns[i];
+    return !reasons[index]&&!c.generated&&!c.primaryKey&&c.resultKey!=='key'&&resultValueType(c.typeName,driver)?value:false;
+  }));
+  return {cells,reasons};
 }
 
 export function resultUpdates(
   data:TableData,cells:(string|null|false)[][],changes:CellChange[],driver:Driver
 ){
+  const grouped=new Map<number,{kind:'update';key:ReturnType<typeof originalRow>;values:{column:string;value:string|null}[]}>();
   for(const {row,column,value} of changes){
     const original=cells[row]?.[column];
     if(original===false||original===undefined)throw new Error('A cell or value is unsupported for result editing.');
     validateValue(data.columns[column].typeName,value,driver);
+    if(original===value)continue;
+    let edit=grouped.get(row);
+    if(!edit){
+      edit={kind:'update',key:originalRow(data,data.rows[row],driver),values:[]};
+      grouped.set(row,edit);
+    }
+    const name=data.columns[column].name;
+    if(edit.values.some(v=>v.column===name))throw new Error('Duplicate result cell.');
+    edit.values.push({column:name,value});
   }
-  const rows=[...new Set(changes.filter(change=>data.rows[change.row][change.column]!==change.value).map(change=>change.row))];
-  return buildEdits(data,changes,type=>resultValueType(type,driver)).map((edit,index)=>{
-    const row=data.rows[rows[index]];
-    const expected=edit.values.map(({column})=>({column,value:row[data.columns.findIndex(item=>item.name===column)]}));
-    return {...edit,key:[...edit.key,...expected]};
-  });
+  return [...grouped.values()];
 }
 
 export function resultDeleteKeys(data:TableData,grid:Grid,driver:Driver){
   const cut=new Set(grid.cutCells.map(cell=>cell.row));
   return data.rows.map((row,index)=>{
-    if(cut.has(data.offset+index))return;
-    const key=[];
-    for(const [position,column] of data.columns.entries()){
-      const value=row[position];
-      if(column.primaryKey&&value===null)return;
-      if(!resultValueType(column.typeName,driver))continue;
-      if(!editableValue(value,driver))return;
-      key.push({column:column.name,value});
-    }
-    return key;
+    if(cut.has(data.offset+index)||data.columns.some((c,i)=>c.resultKey==='original'||(c.resultKey==='key'&&row[i]===null)))return;
+    const key=originalRow(data,row,driver);
+    if(key.length===data.columns.length&&key.every(k=>editableValue(k.value,driver)))return key;
   });
 }
 
-export function resultRowEdits(data:TableData,cells:ReturnType<typeof resultEditCells>,
+export function resultRowEdits(data:TableData,cells:ReturnType<typeof resultEditCells>['cells'],
   keys:ReturnType<typeof resultDeleteKeys>,changes:CellChange[],deleted:number[],added:number[],driver:Driver){
   const removed=new Set(deleted);
   if(removed.size!==deleted.length||removed.size>100)throw new Error('Invalid row deletion or more than 100 rows selected.');
   const deletions=deleted.map(row=>{
     const key=keys[row];
-    if(!key?.length)throw new Error('Delete requires a complete row with a primary key.');
+    if(!key?.length)throw new Error('Delete requires a complete row locator.');
     return {kind:'delete' as const,key};
   });
   const additions=new Map<number,Map<string,string|null>>();
@@ -232,7 +273,7 @@ export function resultRowEdits(data:TableData,cells:ReturnType<typeof resultEdit
     }
     const field=data.columns[column];
     const values=additions.get(row);
-    if(!values||!field||!resultValueType(field.typeName,driver)||values.has(field.name)){
+    if(!values||!field||field.generated||field.resultKey==='original'||!resultValueType(field.typeName,driver)||values.has(field.name)){
       throw new Error('Invalid inserted result cell.');
     }
     validateValue(field.typeName,value,driver);
@@ -243,22 +284,4 @@ export function resultRowEdits(data:TableData,cells:ReturnType<typeof resultEdit
     return {kind:'insert' as const,values:Array.from(values,([column,value])=>({column,value}))};
   });
   return {updates:resultUpdates(data,cells,existing,driver),deletions,inserts};
-}
-
-/** MySQL permits zero-row updates, so detect already stale values before submitting the transaction. */
-export async function checkMysqlResultUpdates(
-  db:Sidecar,target:ResultEditTarget,edits:Pick<ReturnType<typeof resultUpdates>[number],'key'>[]
-){
-  const fields=[...new Set(edits.flatMap(edit=>edit.key.map(field=>field.column)))];
-  const quote=(name:string)=>quoteIdent(name,'mysql');
-  const conditions=edits.map(edit=>'('+edit.key.map(({column,value})=>
-    `${quote(column)} ${value===null?'IS NULL':'= '+literalOrNull(value,'mysql')}`
-  ).join(' AND ')+')');
-  const sql=`SELECT ${fields.map(quote).join(', ')} FROM ${qualifiedName('mysql',target.schema,target.table)} WHERE ${conditions.join(' OR ')}`;
-  const [result]=await db.query({id:target.id,text:sql,from:0,to:sql.length,maxRows:edits.length,capture:{rows:edits.length,cellUnits:65_536}});
-  if(result?.kind==='error')throw new Error(result.message);
-  if(result?.kind!=='rows'||result.grid.hasMore||result.grid.rows.length!==edits.length||result.grid.truncated||
-    edits.some(edit=>!result.grid.rows.some(row=>edit.key.every(key=>row[fields.indexOf(key.column)]===key.value)))){
-    throw new Error('A row changed after running the query. Rerun the SELECT before editing.');
-  }
 }

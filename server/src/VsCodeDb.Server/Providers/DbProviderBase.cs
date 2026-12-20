@@ -12,7 +12,7 @@ using VsCodeDb.Server.Sql;
 /// Shared ADO.NET execution engine with streaming row/cell/memory bounds,
 /// lossless value formatting, cancellation propagation, paging, and transactional grid edits.
 /// </summary>
-public abstract class DbProviderBase : IDbProvider
+public abstract partial class DbProviderBase : IDbProvider
 {
     public abstract string Driver { get; }
     public virtual bool SupportsEnforcedReadOnly => false;
@@ -107,62 +107,23 @@ public abstract class DbProviderBase : IDbProvider
         return true;
     }
 
-    public virtual async Task<CompletionModel> GetCompletionModelAsync(DbConnection conn, DataSourceProfile source, CancellationToken ct)
-    {
-        const int maxSchemas = 20;
-        const int maxTablesPerSchema = 250;
-        var schemas = await GetSchemasAsync(conn, ct).ConfigureAwait(false);
-        var defaultSchema = schemas.FirstOrDefault() ?? "";
-        var tables = new List<CompletionTable>();
-        var foreignKeys = new List<ForeignKeyMeta>();
-        var truncated = schemas.Count > maxSchemas;
-
-        foreach (var schema in schemas.Take(maxSchemas))
-        {
-            ct.ThrowIfCancellationRequested();
-            var list = await GetTablesAsync(conn, schema, ct).ConfigureAwait(false);
-            if (list.Count > maxTablesPerSchema) truncated = true;
-            foreach (var t in list.Take(maxTablesPerSchema))
-            {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    var details = await GetTableDetailsAsync(conn, schema, t.Name, ct).ConfigureAwait(false);
-                    tables.Add(new CompletionTable
-                    {
-                        Schema = schema,
-                        Name = t.Name,
-                        Kind = t.Kind,
-                        Columns = details.Columns.Select(c => new CompletionColumn
-                        {
-                            Name = c.Name,
-                            DataType = c.DataType,
-                            Nullable = c.Nullable,
-                            PrimaryKey = c.PrimaryKey,
-                            HasDefault = c.Default is not null
-                        }).ToList()
-                    });
-                    foreignKeys.AddRange(details.ForeignKeys);
-                }
-                catch
-                {
-                    // Skip unreadable table rather than failing entire completion model.
-                }
-            }
-        }
-
-        return new CompletionModel
-        {
-            DefaultSchema = defaultSchema,
-            Tables = tables,
-            ForeignKeys = foreignKeys,
-            Truncated = truncated ? true : null
-        };
-    }
+    // Completion runs in the background. Providers must supply a bounded catalog query
+    // instead of falling back to a detail query for each table.
+    public abstract Task<CompletionModel> GetCompletionModelAsync(DbConnection conn, DataSourceProfile source, CancellationToken ct);
 
     protected virtual void CancelCommand(DbConnection conn, DbCommand cmd)
     {
         try { cmd.Cancel(); } catch { }
+    }
+
+    // Default System.Text.Json escaping needs at most six bytes per UTF-16 unit.
+    // Count safe ASCII exactly without allocating a second buffer for each value.
+    private static long EscapedBytes(string text)
+    {
+        long bytes = text.Length;
+        foreach (var ch in text)
+            if (ch > 127 || System.Text.Encodings.Web.JavaScriptEncoder.Default.WillEncode(ch)) bytes += 5;
+        return bytes;
     }
 
     public virtual async Task<QueryResultPayload> ExecuteStatementAsync(
@@ -210,7 +171,9 @@ public abstract class DbProviderBase : IDbProvider
         var rows = new List<List<string?>>();
         var truncated = new List<CutCell>();
         var hasMore = false;
-        long totalBytes = 0;
+        long totalBytes = 128 + columns.Sum(c => 32 + EscapedBytes(c.Name) + EscapedBytes(c.TypeName));
+        if (totalBytes > options.MaxResultBytes)
+            throw new StructuredError("RESULT_TOO_LARGE", "Result columns exceeded the byte limit.");
         var maxRows = Math.Max(1, options.MaxRows);
         var cellLimit = Math.Max(64, options.CellLimit);
 
@@ -223,9 +186,13 @@ public abstract class DbProviderBase : IDbProvider
             }
 
             var row = new List<string?>(reader.FieldCount);
+            totalBytes += 3;
             int rowIdx = rows.Count;
             for (int colIdx = 0; colIdx < reader.FieldCount; colIdx++)
             {
+                totalBytes += 5; // null plus separator, or quotes and array framing
+                if (totalBytes > options.MaxResultBytes)
+                    throw new StructuredError("RESULT_TOO_LARGE", "Query result exceeded the byte limit.");
                 if (await reader.IsDBNullAsync(colIdx, ct).ConfigureAwait(false))
                 {
                     row.Add(null);
@@ -235,6 +202,7 @@ public abstract class DbProviderBase : IDbProvider
                 var formatted = FormatCellValue(reader.GetValue(colIdx));
                 if (formatted.Length > cellLimit)
                 {
+                    totalBytes += 64;
                     truncated.Add(new CutCell
                     {
                         Row = rowIdx,
@@ -244,7 +212,7 @@ public abstract class DbProviderBase : IDbProvider
                     formatted = SafeUtf16Prefix(formatted, cellLimit);
                 }
 
-                totalBytes += Encoding.UTF8.GetByteCount(formatted) + 8;
+                totalBytes += EscapedBytes(formatted);
                 if (totalBytes > options.MaxResultBytes)
                 {
                     throw new StructuredError(
@@ -260,6 +228,7 @@ public abstract class DbProviderBase : IDbProvider
         sw.Stop();
         return new QueryResultPayload
         {
+            EstimatedBytes = totalBytes,
             Columns = columns,
             Rows = rows,
             HasMore = hasMore,
@@ -281,7 +250,7 @@ public abstract class DbProviderBase : IDbProvider
         var details = await GetTableDetailsAsync(conn, schema, table, ct).ConfigureAwait(false);
         var sortTuples = sort.Select(s => (s.Column, s.Descending)).ToList();
         var sql = SqlDialect.BuildPagedSelect(Driver, schema, table, filter, sortTuples, Math.Max(0, offset), Math.Clamp(limit, 1, 1000));
-        var payload = await ExecuteStatementAsync(conn, null, sql, new ExecuteOptions(limit, 32768, 120), ct).ConfigureAwait(false);
+        var payload = await ExecuteStatementAsync(conn, null, sql, new ExecuteOptions(limit, int.MaxValue, 120), ct).ConfigureAwait(false);
         return new TablePageResult
         {
             Result = payload,
@@ -296,13 +265,29 @@ public abstract class DbProviderBase : IDbProvider
         string schema,
         string table,
         List<TableEdit> edits,
-        CancellationToken ct)
+        CancellationToken ct,
+        List<string>? resultKey = null)
     {
         if (edits.Count == 0) return 0;
+        if (resultKey != null)
+        {
+            if (existingTx != null || Driver is not ("mysql" or "sqlite"))
+                throw new StructuredError("INVALID_EDIT", "Result saves require a separate automatic transaction on MySQL or SQLite.");
+            return await ApplyResultEditsAsync(conn, schema, table, edits, resultKey, ct).ConfigureAwait(false);
+        }
 
         var details = await GetTableDetailsAsync(conn, schema, table, ct).ConfigureAwait(false);
+        return await ExecuteEditsAsync(conn, existingTx, schema, table, details, edits, ct).ConfigureAwait(false);
+    }
+
+    private async Task<long> ExecuteEditsAsync(DbConnection conn, DbTransaction? existingTx, string schema, string table,
+        TableDetails details, List<TableEdit> edits, CancellationToken ct)
+    {
         var colTypes = details.Columns.ToDictionary(c => c.Name, c => c.DataType, StringComparer.OrdinalIgnoreCase);
 
+        var generated = details.Columns.Where(c => c.Generated == true).Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (edits.Any(e => e.Values?.Any(v => generated.Contains(v.Column)) == true))
+            throw new StructuredError("GENERATED_COLUMN", "Generated columns cannot be edited.");
         var ownTx = existingTx is null;
         var tx = existingTx ?? await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         long totalAffected = 0;
@@ -330,43 +315,14 @@ public abstract class DbProviderBase : IDbProvider
                         var pName = AddTypedParameter(cmd, pIdx++, v.Value, dt);
                         setClauses.Add($"{SqlDialect.QuoteIdent(v.Column, Driver)} = {pName}");
                     }
-                    var whereClauses = new List<string>();
-                    foreach (var k in edit.Key)
-                    {
-                        if (k.Value is null)
-                        {
-                            whereClauses.Add($"{SqlDialect.QuoteIdent(k.Column, Driver)} IS NULL");
-                        }
-                        else
-                        {
-                            colTypes.TryGetValue(k.Column, out var dt);
-                            var pName = AddTypedParameter(cmd, pIdx++, k.Value, dt);
-                            whereClauses.Add($"{SqlDialect.QuoteIdent(k.Column, Driver)} = {pName}");
-                        }
-                    }
-                    cmd.CommandText = $"UPDATE {qualified} SET {string.Join(", ", setClauses)} WHERE {string.Join(" AND ", whereClauses)}";
+                    var predicate = EditPredicate(cmd, edit.Key, colTypes, pIdx);
+                    cmd.CommandText = $"UPDATE {qualified} SET {string.Join(", ", setClauses)} WHERE {predicate}";
                 }
                 else if (edit.Kind == "delete")
                 {
                     if (edit.Key is null || edit.Key.Count == 0)
-                        throw new StructuredError("INVALID_EDIT", "Delete edit requires primary key.");
-
-                    var whereClauses = new List<string>();
-                    int pIdx = 0;
-                    foreach (var k in edit.Key)
-                    {
-                        if (k.Value is null)
-                        {
-                            whereClauses.Add($"{SqlDialect.QuoteIdent(k.Column, Driver)} IS NULL");
-                        }
-                        else
-                        {
-                            colTypes.TryGetValue(k.Column, out var dt);
-                            var pName = AddTypedParameter(cmd, pIdx++, k.Value, dt);
-                            whereClauses.Add($"{SqlDialect.QuoteIdent(k.Column, Driver)} = {pName}");
-                        }
-                    }
-                    cmd.CommandText = $"DELETE FROM {qualified} WHERE {string.Join(" AND ", whereClauses)}";
+                        throw new StructuredError("INVALID_EDIT", "Delete edit requires a key.");
+                    cmd.CommandText = $"DELETE FROM {qualified} WHERE {EditPredicate(cmd, edit.Key, colTypes, 0)}";
                 }
                 else if (edit.Kind == "insert")
                 {
@@ -394,6 +350,9 @@ public abstract class DbProviderBase : IDbProvider
                 {
                     throw new StructuredError("STALE_ROW", $"Row {edit.Kind} changed {affected} row(s); data may have changed concurrently.");
                 }
+                // Non-strict MySQL can silently shorten text or coerce a value.
+                if (Driver == "mysql" && (await QueryRowsAsync(conn, tx, "SHOW WARNINGS", ct)).Count != 0)
+                    throw new StructuredError("MYSQL_WARNING", "MySQL reported a warning while saving. Check value lengths and types.");
                 totalAffected += Math.Max(0, affected);
             }
 
@@ -440,7 +399,9 @@ public abstract class DbProviderBase : IDbProvider
         }
         else if (dt.StartsWith("DECIMAL") || dt.StartsWith("NUMERIC") || dt.StartsWith("NUMBER"))
         {
-            if (decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out var d)) return d;
+            if (value.Contains(','))
+                throw new StructuredError("INVALID_NUMBER", "Use a decimal point without grouping separators.");
+            if (decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var d)) return d;
         }
         else if (dt.StartsWith("REAL") || dt.StartsWith("FLOAT") || dt.StartsWith("DOUBLE"))
         {
@@ -453,13 +414,19 @@ public abstract class DbProviderBase : IDbProvider
         return value;
     }
 
+    protected static Task<List<Dictionary<string, string?>>> QueryRowsAsync(
+        DbConnection conn, string sql, CancellationToken ct, params (string Name, object? Value)[] parameters)
+        => QueryRowsAsync(conn, null, sql, ct, parameters);
+
     protected static async Task<List<Dictionary<string, string?>>> QueryRowsAsync(
         DbConnection conn,
+        DbTransaction? tx,
         string sql,
         CancellationToken ct,
         params (string Name, object? Value)[] parameters)
     {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = sql;
         cmd.CommandTimeout = 60;
         foreach (var (name, val) in parameters)

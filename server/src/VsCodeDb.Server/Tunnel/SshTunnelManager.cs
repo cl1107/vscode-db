@@ -24,10 +24,12 @@ public sealed class SshTunnelManager : IDisposable
             return new TunnelEndpoint(source.Host ?? "localhost", source.Port ?? 0, NullDisposable.Instance);
         }
 
+        if (source.Driver == "oracle" && (string.IsNullOrWhiteSpace(source.Host) || source.Database?.TrimStart().StartsWith('(') == true))
+            throw new StructuredError("SSH_CONFIG_INVALID", "For Oracle over SSH, use a host and service name or SID. TNS aliases and descriptors cannot be safely forwarded.");
         var sshHost = ssh.Host.Trim();
         var sshPort = ssh.Port is > 0 and <= 65535 ? ssh.Port.Value : 22;
         var sshUser = ssh.User.Trim();
-        if (string.IsNullOrEmpty(sshHost) || string.IsNullOrEmpty(sshUser))
+        if (string.IsNullOrEmpty(sshHost) || sshHost.Any(char.IsWhiteSpace) || sshHost.IndexOfAny([',', '*', '?', '!', '|', '@']) >= 0 || string.IsNullOrEmpty(sshUser))
         {
             throw new StructuredError("SSH_CONFIG_INVALID", "SSH host and user are required when SSH tunnel is enabled.");
         }
@@ -37,7 +39,8 @@ public sealed class SshTunnelManager : IDisposable
 
         var connInfo = BuildConnectionInfo(sshHost, sshPort, sshUser, ssh.Auth, ssh.KeyFile, sshSecret);
         var client = new SshClient(connInfo);
-        AttachHostKeyVerification(client, source.Id, sshHost, sshPort);
+        StructuredError? rejection = null;
+        AttachHostKeyVerification(client, source.Id, sshHost, sshPort, error => rejection = error);
 
         try
         {
@@ -55,6 +58,7 @@ public sealed class SshTunnelManager : IDisposable
         catch (Exception ex)
         {
             client.Dispose();
+            if (rejection != null) throw rejection;
             throw new StructuredError("SSH_TUNNEL_FAILED", $"SSH tunnel connection failed: {ex.Message}", inner: ex);
         }
     }
@@ -65,9 +69,11 @@ public sealed class SshTunnelManager : IDisposable
         return $"SSH tunnel established to {source.Ssh?.Host}:{source.Ssh?.Port ?? 22}.";
     }
 
-    public void TrustPendingHost(string sourceId)
+    public void TrustPendingHost(string sourceId, string host, int port, string fingerprint)
     {
-        if (!_untrustedHostKeys.TryRemove(sourceId, out var pending))
+        if (!_untrustedHostKeys.TryRemove(sourceId, out var pending) ||
+            pending.Host != host || pending.Port != port || Fingerprint(pending.KeyData) != fingerprint ||
+            CheckKnownHosts(pending.Host, pending.Port, pending.KeyType, pending.KeyData) != KnownHostStatus.Unknown)
         {
             throw new StructuredError("SSH_HOST_NOT_PENDING", "No pending untrusted SSH host key found for this connection.");
         }
@@ -80,9 +86,11 @@ public sealed class SshTunnelManager : IDisposable
         File.AppendAllText(knownHostsPath, line);
     }
 
-    private void AttachHostKeyVerification(SshClient client, string sourceId, string host, int port)
+    private static string Fingerprint(byte[] key) => "SHA256:" + Convert.ToBase64String(SHA256.HashData(key)).TrimEnd('=');
+
+    private void AttachHostKeyVerification(SshClient client, string sourceId, string host, int port, Action<StructuredError> reject)
     {
-        client.HostKeyReceived += (_, e) =>
+        client.HostKeyReceived += (sender, e) =>
         {
             var known = CheckKnownHosts(host, port, e.HostKeyName, e.HostKey);
             if (known == KnownHostStatus.Matched)
@@ -92,15 +100,17 @@ public sealed class SshTunnelManager : IDisposable
             }
 
             e.CanTrust = false;
-            var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(e.HostKey)).TrimEnd('=');
-            _untrustedHostKeys[sourceId] = (host, port, e.HostKeyName, e.HostKey.ToArray());
+            var fingerprint = Fingerprint(e.HostKey);
             if (known == KnownHostStatus.Mismatch)
             {
-                throw new StructuredError("SSH_HOST_KEY_MISMATCH",
-                    $"SSH host key mismatch for {host}:{port} ({e.HostKeyName} {fingerprint}). Refusing to connect.");
+                _untrustedHostKeys.TryRemove(sourceId, out _);
+                reject(new StructuredError("SSH_HOST_KEY_MISMATCH",
+                    $"SSH host key mismatch for {host}:{port} ({e.HostKeyName} {fingerprint}). Refusing to connect."));
+                return;
             }
-            throw new StructuredError("SSH_HOST_UNTRUSTED",
-                $"Untrusted SSH host {host}:{port} ({e.HostKeyName} {fingerprint}). Trust this host key to continue.");
+            _untrustedHostKeys[sourceId] = (host, port, e.HostKeyName, e.HostKey.ToArray());
+            reject(new StructuredError("SSH_HOST_UNTRUSTED",
+                $"Unknown SSH host {host}:{port} ({e.HostKeyName} {fingerprint}). Verify the fingerprint before trusting this host.", fingerprint: fingerprint));
         };
     }
 
@@ -163,7 +173,7 @@ public sealed class SshTunnelManager : IDisposable
         }
         else
         {
-            // openSsh: try default keys in ~/.ssh
+            // Legacy openSsh profiles use local default keys only.
             var sshDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
             var candidates = new[] { "id_ed25519", "id_ecdsa", "id_rsa" }
                 .Select(f => Path.Combine(sshDir, f))
@@ -200,7 +210,7 @@ public sealed class SshTunnelManager : IDisposable
 
         if (methods.Count == 0)
         {
-            throw new StructuredError("SSH_AUTH_MISSING", "No usable SSH authentication method or key found.");
+            throw new StructuredError("SSH_AUTH_MISSING", "No usable local key. OpenSSH config and agent are not supported. Specify a private key or password.");
         }
 
         return new ConnectionInfo(host, port, user, [.. methods])

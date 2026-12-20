@@ -1,5 +1,6 @@
 namespace VsCodeDb.Server.Tests;
 
+using System.Text.Json;
 using VsCodeDb.Server.Protocol;
 using VsCodeDb.Server.Providers;
 using VsCodeDb.Server.Session;
@@ -10,6 +11,19 @@ using Xunit;
 
 public sealed class SqlSplitterTests
 {
+    [Theory]
+    [InlineData("postgres", "SELECT E'Bob\\'s; book'")]
+    [InlineData("mysql", "SELECT 4--2")]
+    [InlineData("sqlite", "SELECT [a;b] FROM t")]
+    public void PreservesDialectTokens(string driver, string first)
+    {
+        var sql = first + "; SELECT 2;";
+        var parts = SqlSplitter.SplitAll(sql, driver);
+        Assert.Equal([first, "SELECT 2"], parts.Select(s => s.Text).ToArray());
+        Assert.Equal(first, sql[parts[0].From..parts[0].To]);
+        Assert.Equal(first, Assert.Single(SqlSplitter.Split(sql, driver, 4, 4)).Text);
+    }
+
     [Fact]
     public void SplitsUtf16CaretAndMultipleStatements()
     {
@@ -162,6 +176,7 @@ public sealed class SqliteEngineTests : IAsyncLifetime
         _tempDir = Path.Combine(Path.GetTempPath(), "vscdb-dotnet-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempDir);
         _dbFile = Path.Combine(_tempDir, "fixture.sqlite");
+        File.WriteAllBytes(_dbFile, []);
         _profiles = new ProfileStore(Path.Combine(_tempDir, "state"));
         _secrets = new SecretStore();
         _providers = new ProviderRegistry();
@@ -176,6 +191,82 @@ public sealed class SqliteEngineTests : IAsyncLifetime
         await _sessions.DisposeAsync();
         _tunnels.Dispose();
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public async Task CancelIsRegisteredBeforeQueuedWriteStarts()
+    {
+        _profiles.SaveSources([new() { Id = "x", Driver = "sqlite", File = _dbFile }]);
+        var rpc = new RpcDispatcher(_profiles, _secrets, _providers, _tunnels, _sessions, _agent);
+        var session = await _sessions.GetSessionAsync("x", null, default);
+        await session.EnterAsync(_profiles, default);
+        try
+        {
+            var write = rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+            {
+                cmd = "db_execute", args = new { id = "x", request = 47, statements = new[] { new { text = "CREATE TABLE wrong(x)" } } }
+            }), default);
+            var ack = await rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+            {
+                cmd = "cancel_request", args = new { id = 47 }
+            }), default);
+            Assert.True(JsonSerializer.SerializeToElement(ack).GetProperty("cancelled").GetBoolean());
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        finally { session.Exit(); }
+        using var check = session.Connection.CreateCommand();
+        check.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name='wrong'";
+        Assert.Equal(0L, check.ExecuteScalar());
+    }
+
+    [Fact]
+    public async Task DisconnectWaitsForTheBorrowerAndConcurrentOpenIsShared()
+    {
+        _profiles.SaveSources([new() { Id = "x", Driver = "sqlite", File = _dbFile }]);
+        var sessions = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+            Task.Run(() => _sessions.GetSessionAsync("x", null, default))));
+        Assert.All(sessions, session => Assert.Same(sessions[0], session));
+        var first = sessions[0];
+        await first.EnterAsync(_profiles, default);
+        var close = _sessions.DisconnectAsync("x", true);
+        Assert.False(close.IsCompleted);
+        first.Exit();
+        await close.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(System.Data.ConnectionState.Closed, first.Connection.State);
+        await Assert.ThrowsAsync<StructuredError>(() => first.EnterAsync(_profiles, default));
+    }
+
+    [Fact]
+    public async Task ManualProfilesRequireAnExplicitChoiceAndMissingFilesStayMissing()
+    {
+        var source = new DataSourceProfile { Id = "x", Driver = "sqlite", File = _dbFile,
+            Options = new SourceOptions { Transaction = "manual", DefaultSchema = "main" } };
+        _profiles.SaveSources([source]);
+        await _sessions.ConnectAsync("x", default);
+        var statements = SqlSplitter.SplitAll("CREATE TABLE t(x)", "sqlite");
+        var err = await Assert.ThrowsAsync<StructuredError>(() => _sessions.ExecuteStatementsAsync(
+            "x", null, null, null, statements, 10, 128, null, default));
+        Assert.Equal("MODE_REQUIRED", err.Code);
+        _profiles.ChangeSource("y", null, source with { Id = "y" });
+        Assert.Equal(source.Options, _profiles.FindSource("x")!.Options);
+        await _sessions.SetManualCommitAsync("x", null, true, default);
+        var results = await _sessions.ExecuteStatementsAsync("x", null, null, null, statements, 10, 128, null, default);
+        Assert.Null(Assert.Single(results).Error);
+        await _sessions.DisconnectAsync("x", true);
+        File.Move(_dbFile, _dbFile + ".moved");
+        await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => _sessions.ConnectAsync("x", default));
+        Assert.False(File.Exists(_dbFile));
+    }
+
+    [Fact]
+    public async Task UnsupportedRequestsAreRejectedBeforeOpeningRemoteConnections()
+    {
+        var source = new DataSourceProfile { Driver = "sqlServer" };
+        var ex = await Assert.ThrowsAsync<StructuredError>(() => _agent.ExecuteAsync(new AgentExecuteRequest
+            { Source = source, Sql = "SELECT 1\nSELECT 2", Write = true }, default));
+        Assert.Equal("SQL_UNSUPPORTED", ex.Code);
+        var oracle = new DataSourceProfile { Driver = "oracle", Host = "", Database = "ALIAS", Ssh = new() { Enabled = true } };
+        Assert.Equal("SSH_CONFIG_INVALID", Assert.Throws<StructuredError>(() => _tunnels.OpenTunnel(oracle, null)).Code);
     }
 
     [Fact]
@@ -444,6 +535,7 @@ public sealed class SqliteEngineTests : IAsyncLifetime
     public async Task BulkSqliteCompletionHandlesLargeCatalogTruncationAndCancellation()
     {
         var bulkFile = Path.Combine(_tempDir, "bulk-catalog.sqlite");
+        File.WriteAllBytes(bulkFile, []);
         var src = new DataSourceProfile { Id = "bulk", Name = "Bulk", Driver = "sqlite", File = bulkFile, ReadOnly = false };
         _profiles.SaveSources([src]);
         await _sessions.ConnectAsync(src.Id, CancellationToken.None);
@@ -480,6 +572,8 @@ public sealed class SqliteEngineTests : IAsyncLifetime
     {
         var mainFile = Path.Combine(_tempDir, "fk-main.sqlite");
         var auxFile = Path.Combine(_tempDir, "fk-aux.sqlite");
+        File.WriteAllBytes(mainFile, []);
+        File.WriteAllBytes(auxFile, []);
         var src = new DataSourceProfile { Id = "fk-budget", Name = "FK Budget", Driver = "sqlite", File = mainFile, ReadOnly = false };
         _profiles.SaveSources([src]);
         await _sessions.ConnectAsync(src.Id, CancellationToken.None);

@@ -34,7 +34,7 @@ test('Agent SQL invokes native isolated db_agent_execute with re-authorization a
   assert.equal(supportsAgentSql(source,false),true);
   assert.equal(supportsAgentSql({...source,driver:'clickhouse'},false),true);
   assert.equal(supportsAgentSql({...source,driver:'sqlServer'},false),false);
-  assert.equal(supportsAgentSql({...source,driver:'sqlServer'},true),true);
+  assert.equal(supportsAgentSql({...source,driver:'sqlServer'},true),false);
   assert.equal(supportsAgentSql({...source,readOnly:true},true),false);
 });
 

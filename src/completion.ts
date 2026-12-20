@@ -101,7 +101,7 @@ export function registerSqlCompletion(
       if(bound){
         let cache=caches.get(bound.engine);
         if(!cache){cache=new Map();caches.set(bound.engine,cache);}
-        const signature=JSON.stringify(bound.source);
+        const signature=JSON.stringify([bound.engine.catalogRevision,bound.source]);
         let entry=cache.get(signature);
         if(!entry){
           if(cache.size>=24){const oldest=cache.keys().next().value;if(oldest!==undefined)cache.delete(oldest);}
@@ -111,6 +111,8 @@ export function registerSqlCompletion(
         if(!token.isCancellationRequested&&!entry.pending&&Date.now()-entry.at>(model?90_000:8_000)){
           const target=entry;
           target.at=Date.now();
+          target.model=undefined;
+          model=undefined;
           target.pending=bound.engine.completionData({id:bound.source.id}).then(parse,()=>undefined)
             .then(value=>{
               if(value){

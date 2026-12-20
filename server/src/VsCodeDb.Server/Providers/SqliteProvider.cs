@@ -21,7 +21,7 @@ public sealed class SqliteProvider : DbProviderBase
         var builder = new SqliteConnectionStringBuilder
         {
             DataSource = file,
-            Mode = ctx.ReadOnlyConnection ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
+            Mode = ctx.ReadOnlyConnection ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
             Pooling = false
         };
 
@@ -72,7 +72,7 @@ public sealed class SqliteProvider : DbProviderBase
     {
         var master = $"{SqlDialect.QuoteIdent(schema, Driver)}.sqlite_master";
         var rows = await QueryRowsAsync(conn,
-            $"SELECT name, type FROM {master} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name;",
+            $"SELECT name, type FROM {master} WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*' ORDER BY name;",
             ct).ConfigureAwait(false);
 
         return rows.Select(r => new TableSummary
@@ -82,24 +82,28 @@ public sealed class SqliteProvider : DbProviderBase
         }).ToList();
     }
 
-    public override async Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
+    public override Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
+        => ReadDetailsAsync(conn, null, schema, table, ct);
+
+    protected override async Task<TableDetails> ReadDetailsAsync(DbConnection conn, DbTransaction? tx, string schema, string table, CancellationToken ct)
     {
         var quotedSchema = SqlDialect.QuoteIdent(schema, Driver);
         var quotedTable = SqlDialect.QuoteIdent(table, Driver);
 
-        var colRows = await QueryRowsAsync(conn, $"PRAGMA {quotedSchema}.table_info({quotedTable});", ct).ConfigureAwait(false);
-        var columns = colRows.Select(r => new DetailColumn
+        var colRows = await QueryRowsAsync(conn, tx, $"PRAGMA {quotedSchema}.table_xinfo({quotedTable});", ct).ConfigureAwait(false);
+        var columns = colRows.Where(r => r.GetValueOrDefault("hidden") != "1").Select(r => new DetailColumn
         {
             Name = r.GetValueOrDefault("name") ?? "",
             DataType = string.IsNullOrWhiteSpace(r.GetValueOrDefault("type")) ? "ANY" : r["type"]!,
             Nullable = r.GetValueOrDefault("notnull") != "1" && r.GetValueOrDefault("pk") is null or "0",
             Default = r.GetValueOrDefault("dflt_value"),
             PrimaryKey = int.TryParse(r.GetValueOrDefault("pk"), out var pk) && pk > 0,
+            Generated = r.GetValueOrDefault("hidden") is "2" or "3" ? true : null,
             Comment = null
         }).ToList();
 
         var indexes = new List<DetailIndex>();
-        var idxList = await QueryRowsAsync(conn, $"PRAGMA {quotedSchema}.index_list({quotedTable});", ct).ConfigureAwait(false);
+        var idxList = await QueryRowsAsync(conn, tx, $"PRAGMA {quotedSchema}.index_list({quotedTable});", ct).ConfigureAwait(false);
         foreach (var idx in idxList)
         {
             var idxName = idx.GetValueOrDefault("name") ?? "";
@@ -107,7 +111,7 @@ public sealed class SqliteProvider : DbProviderBase
             var origin = idx.GetValueOrDefault("origin") ?? "";
             if (origin == "pk") continue;
 
-            var infoRows = await QueryRowsAsync(conn, $"PRAGMA {quotedSchema}.index_info({SqlDialect.QuoteIdent(idxName, Driver)});", ct).ConfigureAwait(false);
+            var infoRows = await QueryRowsAsync(conn, tx, $"PRAGMA {quotedSchema}.index_info({SqlDialect.QuoteIdent(idxName, Driver)});", ct).ConfigureAwait(false);
             var idxCols = infoRows
                 .OrderBy(r => int.TryParse(r.GetValueOrDefault("seqno"), out var seq) ? seq : 0)
                 .Select(r => r.GetValueOrDefault("name") ?? "")
@@ -119,12 +123,13 @@ public sealed class SqliteProvider : DbProviderBase
             {
                 Name = idxName,
                 Unique = unique,
+                Incomplete = idx.GetValueOrDefault("partial") == "1" || idxCols.Count != infoRows.Count,
                 Columns = idxCols,
                 Key = origin == "u" ? "unique" : null
             });
         }
 
-        var fkRows = await QueryRowsAsync(conn, $"PRAGMA {quotedSchema}.foreign_key_list({quotedTable});", ct).ConfigureAwait(false);
+        var fkRows = await QueryRowsAsync(conn, tx, $"PRAGMA {quotedSchema}.foreign_key_list({quotedTable});", ct).ConfigureAwait(false);
         var foreignKeys = new List<ForeignKeyMeta>();
         foreach (var grp in fkRows.GroupBy(r => r.GetValueOrDefault("id") ?? "0"))
         {
@@ -135,7 +140,7 @@ public sealed class SqliteProvider : DbProviderBase
             if (toCols.Any(string.IsNullOrEmpty) && !string.IsNullOrEmpty(refTable))
             {
                 // Implicit PK reference in SQLite
-                var refInfo = await QueryRowsAsync(conn, $"PRAGMA {quotedSchema}.table_info({SqlDialect.QuoteIdent(refTable, Driver)});", ct).ConfigureAwait(false);
+                var refInfo = await QueryRowsAsync(conn, tx, $"PRAGMA {quotedSchema}.table_info({SqlDialect.QuoteIdent(refTable, Driver)});", ct).ConfigureAwait(false);
                 toCols = refInfo
                     .Select(r => (Name: r.GetValueOrDefault("name") ?? "", Pk: int.TryParse(r.GetValueOrDefault("pk"), out var pk) ? pk : 0))
                     .Where(x => x.Pk > 0)
@@ -154,7 +159,7 @@ public sealed class SqliteProvider : DbProviderBase
             });
         }
 
-        var trigRows = await QueryRowsAsync(conn,
+        var trigRows = await QueryRowsAsync(conn, tx,
             $"SELECT name FROM {quotedSchema}.sqlite_master WHERE type = 'trigger' AND tbl_name = @tbl ORDER BY name;",
             ct, ("@tbl", table)).ConfigureAwait(false);
         var triggers = trigRows.Select(r => new TriggerMeta
@@ -266,7 +271,7 @@ public sealed class SqliteProvider : DbProviderBase
             if (remainingCols <= 0 || tables.Count >= maxTables)
             {
                 var hasAny = await QueryRowsAsync(conn,
-                    $"SELECT 1 FROM {master} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' LIMIT 1;",
+                    $"SELECT 1 FROM {master} WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*' LIMIT 1;",
                     ct).ConfigureAwait(false);
                 if (hasAny.Count > 0) truncated = true;
                 continue;
@@ -278,8 +283,8 @@ public sealed class SqliteProvider : DbProviderBase
                        p.name AS col_name, p.type AS col_type, p."notnull" AS col_notnull,
                        p.dflt_value AS col_default, p.pk AS col_pk
                 FROM {master} m
-                JOIN pragma_table_info(m.name, {schemaLit}) p
-                WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
+                JOIN pragma_table_xinfo(m.name, {schemaLit}) p ON p.hidden <> 1
+                WHERE m.type IN ('table', 'view') AND m.name NOT GLOB 'sqlite_*'
                 ORDER BY m.name, p.cid
                 LIMIT {remainingCols + 1};
                 """, ct).ConfigureAwait(false);
@@ -320,7 +325,7 @@ public sealed class SqliteProvider : DbProviderBase
                     $"""
                     SELECT 1 FROM {master} m
                     JOIN pragma_foreign_key_list(m.name, {schemaLit}) f
-                    WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+                    WHERE m.type = 'table' AND m.name NOT GLOB 'sqlite_*'
                     LIMIT 1;
                     """, ct).ConfigureAwait(false);
                 if (hasAnyFk.Count > 0) truncated = true;
@@ -333,7 +338,7 @@ public sealed class SqliteProvider : DbProviderBase
                        f."table" AS ref_table, f."from" AS col_from, f."to" AS col_to
                 FROM {master} m
                 JOIN pragma_foreign_key_list(m.name, {schemaLit}) f
-                WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+                WHERE m.type = 'table' AND m.name NOT GLOB 'sqlite_*'
                 ORDER BY m.name, f.id, f.seq
                 LIMIT {remainingFkRows + 1};
                 """, ct).ConfigureAwait(false);
@@ -361,8 +366,15 @@ public sealed class SqliteProvider : DbProviderBase
                     var refMeta = tables.FirstOrDefault(t => t.Schema == schema && string.Equals(t.Name, refTable, StringComparison.OrdinalIgnoreCase));
                     if (refMeta is not null)
                     {
-                        toCols = refMeta.Columns.Where(c => c.PrimaryKey).Select(c => c.Name).ToList();
+                        toCols = colRows.Where(r => string.Equals(r.GetValueOrDefault("tbl_name"), refMeta.Name, StringComparison.OrdinalIgnoreCase))
+                            .Select(r => (Name: r["col_name"]!, Pk: int.TryParse(r["col_pk"], out var n) ? n : 0))
+                            .Where(x => x.Pk > 0).OrderBy(x => x.Pk).Select(x => x.Name).ToList();
                     }
+                }
+                if (toCols.Count != fromCols.Count || toCols.Any(string.IsNullOrEmpty))
+                {
+                    truncated = true;
+                    continue;
                 }
                 foreignKeys.Add(new ForeignKeyMeta
                 {

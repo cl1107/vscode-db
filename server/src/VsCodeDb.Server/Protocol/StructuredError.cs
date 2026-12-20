@@ -5,11 +5,13 @@ using System.Text.RegularExpressions;
 public sealed class StructuredError : Exception
 {
     public string Code { get; }
+    public string? Fingerprint { get; }
     public int RpcCode { get; }
 
-    public StructuredError(string code, string message, int rpcCode = -32000, Exception? inner = null)
+    public StructuredError(string code, string message, int rpcCode = -32000, Exception? inner = null, string? fingerprint = null)
         : base(Sanitize(message), inner)
     {
+        Fingerprint = fingerprint;
         Code = code;
         RpcCode = rpcCode;
     }

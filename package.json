@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the native .NET 11 vscode-db-server engine",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "publisher": "cl1107",
   "private": true,
   "engines": {

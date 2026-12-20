@@ -6,7 +6,7 @@ import {homedir} from 'node:os';
 import {type Driver,type Outcome,type Grid,record} from './sidecar';
 import {cellDetail,csvRow,gridToJson,gridToMarkdown,sliceGrid,snapshotWeight} from './result-model';
 import {formatGridCopy,inferTableFromSql,isCopyFormat} from './grid-copy';
-import {checkMysqlResultUpdates,resultEditCells,resultEditTarget,resultSelect,resultRowEdits,resultDeleteKeys,resultValueType,type ResultEditContext,type ResultEditTarget} from './result-edit';
+import {resultEditCells,resultEditTarget,resultSelect,resultRowEdits,resultDeleteKeys,resultValueType,type ResultEditContext,type ResultEditTarget} from './result-edit';
 import {extractResult,extractors,isExtractor} from './result-extract';
 import type {CellChange,TableData} from './table-model';
 
@@ -14,7 +14,7 @@ type RowsOutcome=Extract<Outcome,{kind:'rows'}>;
 type Run={id:string;when:number;source:string;driver:Driver;pins:Set<number>;hidden:Set<number>;titles:Map<number,string>;outcomes:Outcome[];weight:number;
   metadata?:Awaited<ReturnType<typeof resultEditTarget>>;
   refresh?:ResultEditContext;editing?:{context:ResultEditContext;select:NonNullable<ReturnType<typeof resultSelect>>}};
-type ResultEdit={id:string;target:ResultEditTarget;data:TableData;cells:ReturnType<typeof resultEditCells>;keys:ReturnType<typeof resultDeleteKeys>;dirty:boolean};
+type ResultEdit=ReturnType<typeof resultEditCells>&{id:string;target:ResultEditTarget;data:TableData;keys:ReturnType<typeof resultDeleteKeys>;dirty:boolean};
 type OutputLine={when:number;sql:string;source:string;result:string;failed:boolean};
 type View={output:OutputLine[];openEditor?:()=>Promise<void>;label:string;owner:string;runs:Run[];runId?:string;statement:number;page:number;pageSize:number;busy:boolean;closed:boolean;edit?:ResultEdit};
 const CAPTURE_BUDGET=100*1024*1024;
@@ -166,8 +166,8 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
       hasMore:item.grid.hasMore,cutCount:item.grid.truncated,elapsedMs:item.grid.elapsedMs,
       editable:Boolean(run.editing),refreshable:Boolean(run.refresh),
       keys:run.metadata?.columns.map(column=>column.primaryKey),
-      edit:view.edit&&{id:view.edit.id,cells:view.edit.cells,
-        columns:view.edit.data.columns.map(column=>({...column,insertable:resultValueType(column.typeName,run.driver)})),
+      edit:view.edit&&{id:view.edit.id,cells:view.edit.cells,reasons:view.edit.reasons,
+        columns:view.edit.data.columns.map(column=>({...column,insertable:!column.generated&&column.resultKey!=='original'&&resultValueType(column.typeName,run.driver)})),
         deletable:view.edit.keys.map(Boolean)}
     }:item.kind==='error'?{kind:'error',message:item.message}:{kind:'affected',count:item.count,elapsedMs:item.elapsedMs};
     const statuses=run.outcomes.map(o=>o.kind);
@@ -276,7 +276,7 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
           const metadata=await resultEditTarget(run.refresh,select,result.grid);
           if(run.outcomes[identity.statement]!==result)return;
           run.metadata=metadata;
-          await this.#post(view,{...identity,keys:metadata.columns.map(column=>column.primaryKey)});
+          await this.#post(view,{...identity,keys:metadata.columns.map(column=>column.primaryKey),updatesOnly:metadata.columns.some(c=>c.resultKey==='original')});
         }catch(error){
           await this.#post(view,{...identity,reason:explain(error)});
         }
@@ -440,9 +440,9 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
       if(view.closed||view.runId!==run.id)return;
       const {offset,rows}=sliceGrid(result.grid,view.page,view.pageSize);
       const data={columns,offset,rows:result.grid.rows.slice(offset,offset+rows.length),hasMore:result.grid.hasMore};
-      const cells=resultEditCells(data,result.grid,run.driver);
+      const {cells,reasons}=resultEditCells(data,result.grid,run.driver);
       run.metadata={target,columns};
-      view.edit={id:randomUUID(),target,data,cells,keys:resultDeleteKeys(data,result.grid,run.driver),dirty:false};
+      view.edit={id:randomUUID(),target,data,cells,reasons,keys:resultDeleteKeys(data,result.grid,run.driver),dirty:false};
     }finally{
       view.busy=false;
       await this.#publish(view);
@@ -480,12 +480,14 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
       if(JSON.stringify(current)!==JSON.stringify({target,columns:edit.data.columns})){
         throw new Error('The table structure changed. Rerun the SELECT before editing.');
       }
-      if(run.driver==='mysql'&&updates.length+deletions.length)await checkMysqlResultUpdates(db,target,[...updates,...deletions]);
       await this.#checkConnection(context);
       if(view.closed||view.edit!==edit)return;
       context.beforeWrite();
       if(db.revision!==context.revision)throw new Error('The database connection changed. Rerun the SELECT before editing.');
-      const affected=await db.tableCommand('db_apply_edits',{...target,edits});
+      const resultKey=current.columns.filter(c=>c.resultKey==='key').map(c=>c.name);
+      const affected=run.driver==='mysql'||run.driver==='sqlite'
+        ?await db.tableCommand('db_apply_result_edits',{...target,edits,resultKey})
+        :await db.tableCommand('db_apply_edits',{...target,edits});
       if(view.edit===edit)view.edit=undefined;
       run.editing=undefined;
       if(typeof affected!=='number'||!Number.isSafeInteger(affected)||affected<0||affected>edits.length){

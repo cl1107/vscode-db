@@ -1,0 +1,9 @@
+{
+  "version": "1.0.0",
+  "platforms": {
+    "win": {"node": "win32", "folder": "windows", "extension": ".exe"},
+    "osx": {"node": "darwin", "folder": "macos", "extension": ""},
+    "linux": {"node": "linux", "folder": "linux", "extension": ""}
+  },
+  "architectures": {"x64": "x86_64", "arm64": "aarch64"}
+}

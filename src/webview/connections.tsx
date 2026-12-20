@@ -102,6 +102,7 @@ function Connection({source,workspaceName}:{source:Source|null;workspaceName?:st
           <label>Color<select value={draft.color} onChange={e=>update('color',e.target.value as ''|Color)}>{colorOptions.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
           <label>Comment<input value={draft.comment} onChange={e=>update('comment',e.target.value)} placeholder="Optional note shown in tooltip"/></label>
           {workspaceName&&<label className="wide checkbox"><input type="checkbox" checked={link} onChange={event=>setLink(event.target.checked)}/><span>Link to workspace · {workspaceName}</span></label>}
+          {draft.readOnly&&(oracle||draft.driver==='sqlServer')&&<span className="wide">Read-only GUI access is limited to browsing. SQL execution is unavailable.</span>}
           <label className="wide checkbox"><input type="checkbox" checked={draft.readOnly} onChange={e=>update('readOnly',e.target.checked)}/><span>Read-only connection<small>{draft.readOnly?'Prevents writes through this connection.':'Write operations are enabled. Use an account with only the permissions you need.'}</small></span></label>
         </div>
       </fieldset>
@@ -113,7 +114,7 @@ function Connection({source,workspaceName}:{source:Source|null;workspaceName?:st
             <label>SSH host<input value={draft.sshHost} onChange={e=>update('sshHost',e.target.value)} spellCheck={false} placeholder="bastion.example.com or ~/.ssh/config alias"/></label>
             <label>SSH port<input value={draft.sshPort} onChange={e=>update('sshPort',e.target.value)} inputMode="numeric"/></label>
             <label>SSH user<input value={draft.sshUser} onChange={e=>update('sshUser',e.target.value)} autoComplete="off"/></label>
-            <label>Authentication<select value={draft.sshAuth} onChange={e=>{const a=e.target.value;if(a==='openSsh'||a==='password'||a==='keyPair')update('sshAuth',a);}}><option value="openSsh">OpenSSH config &amp; agent</option><option value="keyPair">Private key file</option><option value="password">Password</option></select></label>
+            <label>Authentication<select value={draft.sshAuth} onChange={e=>{const a=e.target.value;if(a==='openSsh'||a==='password'||a==='keyPair')update('sshAuth',a);}}><option value="openSsh">Default local keys (no config or agent)</option><option value="keyPair">Private key file</option><option value="password">Password</option></select></label>
             {draft.sshAuth==='keyPair'&&<label className="wide">Private key file<span className="file"><input value={draft.sshKeyFile} onChange={e=>update('sshKeyFile',e.target.value)} placeholder="~/.ssh/id_ed25519"/><button type="button" className="secondary" onClick={()=>vscode.postMessage({action:'browseKey'})}>Browse…</button></span></label>}
             {draft.sshAuth!=='openSsh'&&<>
               <label className="wide">{draft.sshAuth==='keyPair'?'Key passphrase (optional)':'SSH password'}<input type="password" disabled={draft.clearSshSecret} value={draft.sshSecret} onChange={e=>update('sshSecret',e.target.value)} autoComplete="new-password" placeholder={hasExistingSsh?'Leave blank to keep saved SSH secret':''}/></label>

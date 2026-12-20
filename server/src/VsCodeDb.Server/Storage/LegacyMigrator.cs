@@ -84,7 +84,6 @@ public static class LegacyMigrator
             var expectedCanon = expectedProject is not null ? CanonicalPath(expectedProject) : null;
 
             JsonElement? matchedProjectMap = null;
-            JsonElement? fallbackProjectMap = null;
 
             foreach (var projProp in doc.RootElement.EnumerateObject())
             {
@@ -96,13 +95,9 @@ public static class LegacyMigrator
                     matchedProjectMap = projProp.Value;
                     break;
                 }
-                if (fallbackProjectMap is null && projProp.Value.TryGetProperty(sourceId, out _))
-                {
-                    fallbackProjectMap = projProp.Value;
-                }
             }
 
-            var targetMap = matchedProjectMap ?? fallbackProjectMap;
+            var targetMap = matchedProjectMap;
             if (targetMap is null || !targetMap.Value.TryGetProperty(sourceId, out var arr) || arr.ValueKind != JsonValueKind.Array)
             {
                 return null;

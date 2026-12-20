@@ -12,7 +12,7 @@ export function tableDetail({data,writable,revision,limit}:Snapshot){
   const index=Math.floor(offset/limit);
   const edit=writable?{
     id:String(revision),
-    columns:columns.map(c=>({...c,insertable:safeKeyType(c.typeName)})),
+    columns:columns.map(c=>({...c,insertable:!c.generated&&safeKeyType(c.typeName)})),
     deletable:rows.map(row=>rowEditable(data,row)),
     cells:rows.map(row=>row.map((value,i)=>cellEditable(data,row,i)?value:false as const))
   }:undefined;

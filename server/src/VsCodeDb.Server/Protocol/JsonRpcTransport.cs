@@ -50,7 +50,8 @@ public sealed class JsonRpcTransport : IDisposable
                 var payload = await ReadFrameAsync(ct).ConfigureAwait(false);
                 if (payload is null) break; // EOF
 
-                var task = Task.Run(() => ProcessMessageAsync(payload, ct), ct);
+                // Dispatch registers cancellation synchronously before the next frame.
+                var task = ProcessMessageAsync(payload, ct);
                 lock (inflightLock)
                 {
                     inflight.Add(task);
@@ -132,7 +133,7 @@ public sealed class JsonRpcTransport : IDisposable
         {
             if (id.HasValue)
             {
-                await WriteErrorAsync(id, se.RpcCode, se.Message, new { code = se.Code }, ct).ConfigureAwait(false);
+                await WriteErrorAsync(id, se.RpcCode, se.Message, new { code = se.Code, fingerprint = se.Fingerprint }, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -222,12 +223,7 @@ public sealed class JsonRpcTransport : IDisposable
 
     private async Task WriteResultAsync(JsonElement id, object? result, CancellationToken ct)
     {
-        var envelope = new JsonObject
-        {
-            ["jsonrpc"] = "2.0",
-            ["id"] = JsonNode.Parse(id.GetRawText()),
-            ["result"] = result is null ? null : JsonSerializer.SerializeToNode(result, JsonOptions)
-        };
+        var envelope = new { jsonrpc = "2.0", id, result };
         await WriteFrameAsync(JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions), ct).ConfigureAwait(false);
     }
 

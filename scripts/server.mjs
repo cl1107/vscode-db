@@ -6,12 +6,8 @@ import {join, resolve} from 'node:path';
 const root = resolve(import.meta.dirname, '..');
 const localSdk = join(homedir(), '.dotnet', process.platform === 'win32' ? 'dotnet.exe' : 'dotnet');
 const dotnet = process.env.DOTNET_BIN || (existsSync(localSdk) ? localSdk : 'dotnet');
-const platforms = {
-  win: {node: 'win32', folder: 'windows', extension: '.exe'},
-  osx: {node: 'darwin', folder: 'macos', extension: ''},
-  linux: {node: 'linux', folder: 'linux', extension: ''},
-};
-const architectures = {x64: 'x86_64', arm64: 'aarch64'};
+const {platforms, architectures, version: serverVersion} =
+  JSON.parse(readFileSync(join(root, 'src/server-platforms.json'), 'utf8'));
 const host = Object.keys(platforms).find(os => platforms[os].node === process.platform);
 const nativeRid = `${host}-${process.arch}`;
 const [, , command, rid = nativeRid] = process.argv;
@@ -26,7 +22,7 @@ function publish() {
     throw new Error(`Unsupported RID: ${rid}`);
   }
   const platform = platforms[os];
-  const folder = `bin/v1.0.0/${platform.folder}-${architectures[arch]}`;
+  const folder = `bin/v${serverVersion}/${platform.folder}-${architectures[arch]}`;
   const binary = `${folder}/vscode-db-server${platform.extension}`;
   const path = join(root, binary);
   run(dotnet, 'publish', 'server/src/VsCodeDb.Server/VsCodeDb.Server.csproj',
@@ -35,7 +31,10 @@ function publish() {
     '-p:DebugType=none', '-o', folder);
   if (!statSync(path).isFile()) throw new Error(`Missing server: ${path}`);
   if (!platform.extension) chmodSync(path, 0o755);
-  if (rid === nativeRid) run(path, '--version');
+  if (rid === nativeRid) {
+    const banner = execFileSync(path, ['--version'], {encoding: 'utf8', windowsHide: true});
+    if (!banner.startsWith(`vscode-db-server ${serverVersion} (`)) throw new Error('Server version does not match platform manifest');
+  }
   console.log(path);
   return {binary, target: `${platform.node}-${arch}`};
 }

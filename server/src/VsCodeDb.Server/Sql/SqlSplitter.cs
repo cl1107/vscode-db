@@ -67,7 +67,7 @@ public static class SqlSplitter
         bool hashComments = driver is "mysql";
         bool dollarQuoting = driver is "postgres";
         bool nestedBlockComments = driver is "postgres";
-        bool bracketIdents = driver is "sqlServer";
+        bool bracketIdents = driver is "sqlServer" or "sqlite";
         bool goBatch = driver is "sqlServer";
         bool oracleMode = driver is "oracle";
 
@@ -109,7 +109,8 @@ public static class SqlSplitter
             char c = text[i];
 
             // Line comment --
-            if (c == '-' && i + 1 < len && text[i + 1] == '-')
+            if (c == '-' && i + 1 < len && text[i + 1] == '-' &&
+                (driver != "mysql" || i + 2 == len || char.IsWhiteSpace(text[i + 2]) || char.IsControl(text[i + 2])))
             {
                 i += 2;
                 while (i < len && text[i] != '\n') i++;
@@ -175,13 +176,15 @@ public static class SqlSplitter
                 }
             }
 
-            // Single-quoted string
+            // PostgreSQL only enables backslash escapes in E-prefixed literals.
+            var escapedLiteral = backslashEscape || (dollarQuoting && i > 0 &&
+                text[i - 1] is 'e' or 'E' && (i == 1 || !IsIdentChar(text[i - 2])));
             if (c == '\'')
             {
                 i++;
                 while (i < len)
                 {
-                    if (backslashEscape && text[i] == '\\' && i + 1 < len)
+                    if (escapedLiteral && text[i] == '\\' && i + 1 < len)
                     {
                         i += 2;
                         continue;
@@ -362,6 +365,12 @@ public static class SqlSplitter
             // Semicolon terminator
             if (c == ';')
             {
+                // Let SQLite decide whether END closes a trigger or a CASE expression.
+                if (driver == "sqlite" && !SqliteBoundary.Complete(text[stmtStart..(i + 1)]))
+                {
+                    i++;
+                    continue;
+                }
                 if (!oracleMode)
                 {
                     Emit(i);
@@ -406,6 +415,12 @@ public static class SqlSplitter
         }
 
         return results;
+    }
+
+    private static class SqliteBoundary
+    {
+        static SqliteBoundary() => SQLitePCL.Batteries_V2.Init();
+        internal static bool Complete(string sql) => SQLitePCL.raw.sqlite3_complete(sql) != 0;
     }
 
     private static bool IsPlsqlHeader(List<string> words)

@@ -70,7 +70,7 @@ Windows 客户端将 `command` 设为 `node`，将 `args` 设为 `["C:\\Users\\m
 ## 预览版边界
 
 - **不共用 GUI 事务。** 执行时 `vscode-db-server` 通过原生 `db_agent_execute` 打开一条完全独立的短生命周期数据库连接（只读模式下同时开启数据库/驱动级只读事务），完成后立即释放；不会提交、回滚或释放 GUI 的事务，也不会向磁盘写入临时配置或凭据。授权绑定原始保存的数据源，变更配置须重新批准。数据库账号仍须最小授权。
-- **只读能力与写授权不同。** 具备数据库/驱动端强制只读语义的驱动（SQLite、PostgreSQL、MySQL/MariaDB、Oracle、ClickHouse）支持原生隔离只读会话（Read）；SQL Server 仅支持路由提示（`ApplicationIntent=ReadOnly`），不保证数据库端只读，因此只读模式 fail-closed 拒绝。所有 6 种驱动在非只读配置且明确单独授权后均支持独立可写会话（Write）。最终能力还取决于连接本身和数据库账号权限。
+- **只读能力与写授权不同。** 具备数据库/驱动端强制只读语义的驱动（SQLite、PostgreSQL、MySQL/MariaDB、Oracle、ClickHouse）支持原生隔离只读会话（Read）；SQL Server 的路由提示无法强制只读，且单个批次可能包含多条语句，因此暂不开放 Agent SQL。其余五种驱动在可写配置且明确单独授权后支持独立写入。最终能力还取决于连接本身和数据库账号权限。
 - Windows 使用本机命名管道，令牌目录继承用户配置文件的访问权限，客户端发送请求前验证服务端身份。macOS 和 Linux 使用私有目录中的 Unix socket。同一操作系统用户下能读取令牌的程序可以访问已授权的内容。
 - 元数据结果有上限，不导出密码、SSH 配置或 SecretStorage。可在 **Manage Agent Connections** 中撤销授权，或关闭全局设置。退出该 VS Code 窗口会关闭 Gateway。
 - 现有 GUI 查询与事务流程保持不变。此改造不要求另起 DBHub，也不改变 Sidecar 的固定版本。

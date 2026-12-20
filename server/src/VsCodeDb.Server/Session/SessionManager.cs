@@ -17,8 +17,89 @@ public sealed class ManagedSession : IAsyncDisposable
     public IDbProvider Provider { get; }
     public DbConnection Connection { get; }
     public IDisposable TunnelLease { get; }
-    public SemaphoreSlim Gate { get; } = new(1, 1);
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private int _closing;
+    public bool Closing => Volatile.Read(ref _closing) != 0;
+
+    public async Task EnterAsync(ProfileStore profiles, CancellationToken ct, bool rollback = false)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (Closing || Connection.State != ConnectionState.Open)
+                throw new StructuredError("NO_SESSION", "Connection closed. Reconnect before retrying.");
+            if (!rollback) EnsureCurrent(profiles);
+        }
+        catch { Exit(); throw; }
+    }
+
+    public void Exit() => _gate.Release();
+
+    public void EnsureCurrent(ProfileStore profiles)
+    {
+        if (profiles.FindSource(TargetId) != Source)
+            throw new StructuredError("PROFILE_CHANGED", "Connection settings changed. Disconnect and reconnect before continuing. Pending work must be rolled back.");
+    }
     public bool ManualCommit { get; set; }
+    public bool ModeChosen { get; set; }
+
+    private string? _oracleDefault;
+    private bool _mysqlSchemaSelected;
+
+    public async Task SelectSchemaAsync(string? schema, CancellationToken ct)
+    {
+        schema = string.IsNullOrWhiteSpace(schema) ? Source.Options?.DefaultSchema : schema;
+        if (Provider.Driver == "postgres" && string.IsNullOrWhiteSpace(schema))
+        {
+            using var reset = Connection.CreateCommand();
+            reset.Transaction = ActiveTransaction;
+            reset.CommandText = "RESET search_path";
+            await reset.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return;
+        }
+        if (Provider.Driver == "oracle" && _oracleDefault == null)
+        {
+            using var current = Connection.CreateCommand();
+            current.Transaction = ActiveTransaction;
+            current.CommandText = "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL";
+            _oracleDefault = (await current.ExecuteScalarAsync(ct).ConfigureAwait(false))?.ToString();
+            if (string.IsNullOrWhiteSpace(_oracleDefault))
+                throw new StructuredError("NO_DEFAULT_SCHEMA", "Cannot determine the initial Oracle schema.");
+        }
+        if (string.IsNullOrWhiteSpace(schema)) schema = Provider.Driver switch
+        {
+            "mysql" => ProfileStore.DatabaseOverride(TargetId) ?? Source.Database,
+            "oracle" => _oracleDefault,
+            _ => null
+        };
+        if (string.IsNullOrWhiteSpace(schema))
+        {
+            if (_mysqlSchemaSelected)
+                throw new StructuredError("NO_DEFAULT_SCHEMA", "No default database configured. Select a database or reconnect.");
+            return;
+        }
+        ValidateSchema(Source, schema);
+        await Provider.SetActiveSchemaAsync(Connection, ActiveTransaction, schema, ct).ConfigureAwait(false);
+        if (Provider.Driver == "mysql") _mysqlSchemaSelected = true;
+    }
+
+    internal static void ValidateSchema(DataSourceProfile source, string schema)
+    {
+        if (source.Driver is "sqlServer" or "clickhouse" or "sqlite")
+        {
+            if ((source.Driver == "sqlite" && schema == "main") ||
+                (source.Driver == "clickhouse" && schema == (string.IsNullOrEmpty(source.Database) ? "default" : source.Database))) return;
+            throw new StructuredError("SCHEMA_UNSUPPORTED", "This driver cannot switch the execution schema. Select Default and qualify table names explicitly.");
+        }
+    }
+
+    public void CheckGuiSql()
+    {
+        if (Source.ReadOnly && Provider.Driver is "sqlServer" or "oracle")
+            throw new StructuredError("READ_ONLY_UNSUPPORTED", "Only catalog browsing is available for this read-only profile. GUI SQL cannot guarantee read-only execution on this driver.");
+        if (!ModeChosen && Source.Options?.Transaction == "manual")
+            throw new StructuredError("MODE_REQUIRED", "This migrated profile uses manual transactions. Enable Manual Commit before executing SQL.");
+    }
     public DbTransaction? ActiveTransaction { get; set; }
 
     public ManagedSession(
@@ -39,6 +120,8 @@ public sealed class ManagedSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _closing, 1) != 0) return;
+        await _gate.WaitAsync().ConfigureAwait(false);
         if (ActiveTransaction is not null)
         {
             try { await ActiveTransaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
@@ -47,7 +130,8 @@ public sealed class ManagedSession : IAsyncDisposable
         }
         try { await Connection.DisposeAsync().ConfigureAwait(false); } catch { }
         try { TunnelLease.Dispose(); } catch { }
-        Gate.Dispose();
+        // Queued borrowers must be able to wake and observe Closing.
+        Exit();
     }
 }
 
@@ -65,6 +149,10 @@ public sealed class SessionManager : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, ManagedSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<long, CancellationTokenSource> _activeRequests = new();
+
+    // Serialize opening/retiring the same target, without holding this lock during queries.
+    private readonly SemaphoreSlim[] _life = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+    private SemaphoreSlim Lifecycle(string id) => _life[(uint)StringComparer.Ordinal.GetHashCode(ProfileStore.BaseSourceId(id)) % (uint)_life.Length];
 
     public SessionManager(
         ProfileStore profiles,
@@ -85,7 +173,11 @@ public sealed class SessionManager : IAsyncDisposable
         var cts = CancellationTokenSource.CreateLinkedTokenSource(parentCt);
         if (requestId.HasValue)
         {
-            _activeRequests[requestId.Value] = cts;
+            if (!_activeRequests.TryAdd(requestId.Value, cts))
+            {
+                cts.Dispose();
+                throw new StructuredError("DUPLICATE_REQUEST", "Request is already in progress.");
+            }
         }
         return cts;
     }
@@ -94,7 +186,7 @@ public sealed class SessionManager : IAsyncDisposable
     {
         if (requestId.HasValue)
         {
-            _activeRequests.TryRemove(requestId.Value, out _);
+            _activeRequests.TryRemove(new KeyValuePair<long, CancellationTokenSource>(requestId.Value, cts));
         }
         cts.Dispose();
     }
@@ -112,7 +204,7 @@ public sealed class SessionManager : IAsyncDisposable
     public List<string> ConnectedTargets()
     {
         return _sessions.Values
-            .Where(s => s.Connection.State == ConnectionState.Open)
+            .Where(s => !s.Closing && s.Connection.State == ConnectionState.Open && _profiles.FindSource(s.TargetId) == s.Source)
             .Select(s => s.TargetId)
             .Distinct(StringComparer.Ordinal)
             .ToList();
@@ -134,15 +226,22 @@ public sealed class SessionManager : IAsyncDisposable
         }
     }
 
-    public async Task ConnectAsync(string targetId, CancellationToken ct)
+    public async Task ConnectAsync(string targetId, CancellationToken ct, DataSourceProfile? expected = null,
+        string? password = null, string? sshSecret = null)
     {
-        var session = await OpenOrGetSessionAsync(targetId, console: null, ct).ConfigureAwait(false);
-        // Verify connection is alive
-        if (session.Connection.State != ConnectionState.Open)
+        var lifecycle = Lifecycle(targetId);
+        await lifecycle.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            await DisconnectAsync(targetId, wholeSource: false).ConfigureAwait(false);
-            await OpenOrGetSessionAsync(targetId, console: null, ct).ConfigureAwait(false);
+            if (expected != null)
+            {
+                if (_profiles.FindSource(targetId) != expected)
+                    throw new StructuredError("PROFILE_CHANGED", "Connection changed in another window. Refresh and retry.");
+                _secrets.Set(expected, password, sshSecret);
+            }
+            await OpenOrGetSessionAsyncLocked(targetId, null, ct).ConfigureAwait(false);
         }
+        finally { lifecycle.Release(); }
     }
 
     public async Task<ManagedSession> GetSessionAsync(string targetId, string? console, CancellationToken ct)
@@ -150,6 +249,7 @@ public sealed class SessionManager : IAsyncDisposable
         var key = SessionKey(targetId, console);
         if (_sessions.TryGetValue(key, out var existing) && existing.Connection.State == ConnectionState.Open)
         {
+            existing.EnsureCurrent(_profiles);
             return existing;
         }
 
@@ -157,18 +257,69 @@ public sealed class SessionManager : IAsyncDisposable
         return await OpenOrGetSessionAsync(targetId, console, ct).ConfigureAwait(false);
     }
 
+    private async Task<T> WithSessionAsync<T>(string targetId, string? console, Func<ManagedSession, Task<T>> run, CancellationToken ct)
+    {
+        var session = await GetSessionAsync(targetId, console, ct).ConfigureAwait(false);
+        await session.EnterAsync(_profiles, ct).ConfigureAwait(false);
+        try { return await run(session).ConfigureAwait(false); }
+        finally { session.Exit(); }
+    }
+
+    public Task<T> ReadCatalogAsync<T>(string targetId, Func<ManagedSession, Task<T>> read, CancellationToken ct)
+        => WithSessionAsync(targetId, null, async session =>
+        {
+            // These providers require every command to enlist in the active local transaction.
+            if (session.ActiveTransaction != null && session.Source.Driver is "mysql" or "sqlServer")
+                throw new StructuredError("MANUAL_TRANSACTION", "Finish the active transaction before browsing this connection.");
+            var result = await read(session).ConfigureAwait(false);
+            session.EnsureCurrent(_profiles);
+            return result;
+        }, ct);
+
+    public Task<T> RunAutoCommitAsync<T>(string targetId, Func<ManagedSession, Task<T>> write, CancellationToken ct)
+        => WithSessionAsync(targetId, null, session =>
+        {
+            if (session.Source.ReadOnly)
+                throw new StructuredError("READ_ONLY_PROFILE", "Connection is read-only. Changes are not allowed.");
+            session.CheckGuiSql();
+            if (session.ManualCommit || session.ActiveTransaction != null)
+                throw new StructuredError("MANUAL_TRANSACTION", "Return to auto-commit before editing a table or changing databases.");
+            return write(session);
+        }, ct);
+
+    public Task<T> RunSqlAsync<T>(string targetId, string? console, bool? manual, string? schema,
+        Func<ManagedSession, Task<T>> run, CancellationToken ct)
+        => WithSessionAsync(targetId, console, async session =>
+        {
+            session.CheckGuiSql();
+            if (manual.HasValue && session.ManualCommit != manual.Value)
+                throw new StructuredError("MODE_CHANGED", "Transaction mode changed. Reconnect before executing SQL.");
+            if (session.ManualCommit && session.ActiveTransaction is null)
+                session.ActiveTransaction = await session.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await session.SelectSchemaAsync(schema, ct).ConfigureAwait(false);
+            return await run(session).ConfigureAwait(false);
+        }, ct);
+
     public async Task DisconnectAsync(string targetId, bool wholeSource)
     {
+        var lifecycle = Lifecycle(targetId);
+        await lifecycle.WaitAsync().ConfigureAwait(false);
+        try { await DisconnectAsyncLocked(targetId, wholeSource).ConfigureAwait(false); }
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task DisconnectAsyncLocked(string targetId, bool wholeSource)
+    {
         var baseId = ProfileStore.BaseSourceId(targetId);
-        var keysToRemove = _sessions.Keys.Where(k =>
+        var keysToRemove = _sessions.ToArray().Where(pair =>
         {
-            var session = _sessions[k];
+            var session = pair.Value;
             if (wholeSource)
             {
                 return ProfileStore.BaseSourceId(session.TargetId) == baseId;
             }
             return session.TargetId == targetId;
-        }).ToList();
+        }).Select(pair => pair.Key).ToList();
 
         foreach (var key in keysToRemove)
         {
@@ -181,6 +332,14 @@ public sealed class SessionManager : IAsyncDisposable
 
     public async Task ReleaseConsoleAsync(string targetId, string console)
     {
+        var lifecycle = Lifecycle(targetId);
+        await lifecycle.WaitAsync().ConfigureAwait(false);
+        try { await ReleaseConsoleAsyncLocked(targetId, console).ConfigureAwait(false); }
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task ReleaseConsoleAsyncLocked(string targetId, string console)
+    {
         var key = SessionKey(targetId, console);
         if (_sessions.TryRemove(key, out var session))
         {
@@ -190,8 +349,9 @@ public sealed class SessionManager : IAsyncDisposable
 
     public async Task SetManualCommitAsync(string targetId, string? console, bool manual, CancellationToken ct)
     {
-        var session = await GetSessionAsync(targetId, console, ct).ConfigureAwait(false);
-        await session.Gate.WaitAsync(ct).ConfigureAwait(false);
+        var session = !manual && _sessions.TryGetValue(SessionKey(targetId, console), out var active)
+            ? active : await GetSessionAsync(targetId, console, ct).ConfigureAwait(false);
+        await session.EnterAsync(_profiles, ct, rollback: !manual).ConfigureAwait(false);
         try
         {
             if (!manual && session.ActiveTransaction is not null)
@@ -201,10 +361,11 @@ public sealed class SessionManager : IAsyncDisposable
                 session.ActiveTransaction = null;
             }
             session.ManualCommit = manual;
+            session.ModeChosen = true;
         }
         finally
         {
-            session.Gate.Release();
+            session.Exit();
         }
     }
 
@@ -216,7 +377,7 @@ public sealed class SessionManager : IAsyncDisposable
             throw new StructuredError("NO_SESSION", "No active database session found for this transaction.");
         }
 
-        await session.Gate.WaitAsync(ct).ConfigureAwait(false);
+        await session.EnterAsync(_profiles, ct, rollback: !commit).ConfigureAwait(false);
         try
         {
             if (session.ActiveTransaction is null) return;
@@ -233,7 +394,7 @@ public sealed class SessionManager : IAsyncDisposable
         }
         finally
         {
-            session.Gate.Release();
+            session.Exit();
         }
     }
 
@@ -248,36 +409,24 @@ public sealed class SessionManager : IAsyncDisposable
         long? requestId,
         CancellationToken parentCt)
     {
-        var session = await GetSessionAsync(targetId, console, parentCt).ConfigureAwait(false);
+        if (statements.Count > 5000 || statements.Sum(s => (long)s.Text.Length) > 2_000_000)
+            throw new StructuredError("BATCH_TOO_LARGE", "Run a smaller SQL batch.");
         using var cts = RegisterRequest(requestId, parentCt);
         var ct = cts.Token;
 
         try
         {
-            await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-            try
+            return await RunSqlAsync(targetId, console, consoleManual, schema, async session =>
             {
-                if (console is not null && consoleManual.HasValue)
-                {
-                    session.ManualCommit = consoleManual.Value;
-                }
-
-                if (session.ManualCommit && session.ActiveTransaction is null)
-                {
-                    session.ActiveTransaction = await session.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-                }
-
-                if (!string.IsNullOrWhiteSpace(schema))
-                {
-                    await session.Provider.SetActiveSchemaAsync(session.Connection, session.ActiveTransaction, schema, ct).ConfigureAwait(false);
-                }
-
                 var outcomes = new List<ExecutionOutcome>(statements.Count);
                 var executedTexts = new List<string>(statements.Count);
 
+                // Reserve 16 MiB of the 48 MiB frame for statement text and RPC metadata.
+                long remainingBytes = 32L * 1024 * 1024;
                 foreach (var stmt in statements)
                 {
                     ct.ThrowIfCancellationRequested();
+                    session.EnsureCurrent(_profiles);
                     if (session.Source.ReadOnly && SqlDialect.IsMutatingStatement(stmt.Text))
                     {
                         outcomes.Add(new ExecutionOutcome
@@ -294,9 +443,12 @@ public sealed class SessionManager : IAsyncDisposable
                             session.Connection,
                             session.ActiveTransaction,
                             stmt.Text,
-                            new ExecuteOptions(maxRows, cellLimit),
+                            new ExecuteOptions(maxRows, cellLimit, MaxResultBytes: remainingBytes),
                             ct).ConfigureAwait(false);
 
+                        remainingBytes -= payload.EstimatedBytes;
+                        if (remainingBytes < 0)
+                            throw new StructuredError("RESULT_TOO_LARGE", "Result exceeded the batch size limit.");
                         executedTexts.Add(stmt.Text);
                         outcomes.Add(new ExecutionOutcome
                         {
@@ -304,17 +456,26 @@ public sealed class SessionManager : IAsyncDisposable
                             Result = payload
                         });
                     }
+                    catch (StructuredError ex) when (ex.Code == "RESULT_TOO_LARGE")
+                    {
+                        outcomes.Add(new ExecutionOutcome
+                        {
+                            Statement = stmt,
+                            Error = "Result too large. This statement may have executed. Remaining statements skipped. Check the database before retrying."
+                        });
+                        break;
+                    }
                     catch (OperationCanceledException)
                     {
                         throw;
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
-                        outcomes.Add(new ExecutionOutcome
-                        {
-                            Statement = stmt,
-                            Error = StructuredError.Sanitize(ex.Message)
-                        });
+                        var error = StructuredError.Sanitize(ex.Message);
+                        remainingBytes -= 6L * error.Length;
+                        if (remainingBytes < 0) error += " Batch response limit reached. Remaining statements skipped.";
+                        outcomes.Add(new ExecutionOutcome { Statement = stmt, Error = error });
+                        if (remainingBytes < 0) break;
                     }
                 }
 
@@ -324,11 +485,7 @@ public sealed class SessionManager : IAsyncDisposable
                 }
 
                 return outcomes;
-            }
-            finally
-            {
-                session.Gate.Release();
-            }
+            }, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -338,19 +495,29 @@ public sealed class SessionManager : IAsyncDisposable
 
     private async Task<ManagedSession> OpenOrGetSessionAsync(string targetId, string? console, CancellationToken ct)
     {
+        var lifecycle = Lifecycle(targetId);
+        await lifecycle.WaitAsync(ct).ConfigureAwait(false);
+        try { return await OpenOrGetSessionAsyncLocked(targetId, console, ct).ConfigureAwait(false); }
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task<ManagedSession> OpenOrGetSessionAsyncLocked(string targetId, string? console, CancellationToken ct)
+    {
         var key = SessionKey(targetId, console);
         if (_sessions.TryGetValue(key, out var existing) && existing.Connection.State == ConnectionState.Open)
         {
+            existing.EnsureCurrent(_profiles);
             return existing;
         }
 
         var source = _profiles.FindSource(targetId)
             ?? throw new StructuredError("SOURCE_NOT_FOUND", $"Connection profile '{targetId}' was not found.");
 
+        if (existing?.ManualCommit == true)
+            throw new StructuredError("SESSION_LOST", "Manual transaction session lost. Disconnect before reconnecting.");
         var provider = _providers.Get(source.Driver);
         var dbOverride = ProfileStore.DatabaseOverride(targetId);
-        var password = _secrets.GetPassword(targetId);
-        var sshSecret = _secrets.GetSshSecret(targetId);
+        var (password, sshSecret) = _secrets.Get(source);
 
         var tunnel = _tunnels.OpenTunnel(source, sshSecret);
         try
@@ -358,10 +525,8 @@ public sealed class SessionManager : IAsyncDisposable
             var ctx = new ConnectionContext(source, tunnel.Host, tunnel.Port, dbOverride, password, source.ReadOnly, _tnsAdmin);
             var conn = await provider.OpenConnectionAsync(ctx, ct).ConfigureAwait(false);
             var session = new ManagedSession(key, targetId, source, provider, conn, tunnel.Lease);
-            if (source.Options?.Transaction == "manual")
-            {
-                session.ManualCommit = true;
-            }
+            try { session.EnsureCurrent(_profiles); }
+            catch { await conn.DisposeAsync().ConfigureAwait(false); throw; }
 
             if (_sessions.TryRemove(key, out var old))
             {

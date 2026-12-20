@@ -1,3 +1,4 @@
+import manifest from './server-platforms.json';
 import {createHash} from 'node:crypto';
 import {constants, createReadStream, createWriteStream} from 'node:fs';
 import {access, chmod, mkdir, mkdtemp, rename, rm} from 'node:fs/promises';
@@ -68,40 +69,15 @@ export function resolvePlatformTarget(options: {
   const platform = options.platform ?? process.platform;
   const rawArch = options.arch ?? process.arch;
 
-  let os: SidecarOs;
-  let ridOs: string;
-  if (platform === 'darwin') {
-    os = 'macos';
-    ridOs = 'osx';
-  } else if (platform === 'linux') {
-    os = 'linux';
-    ridOs = 'linux';
-  } else if (platform === 'win32') {
-    os = 'windows';
-    ridOs = 'win';
-  } else {
-    return {
-      supported: false,
-      reason: `Unsupported operating system "${platform}". VS Code DB server v${options.version} supports macOS, Linux, and Windows (arm64/x64).`
-    };
-  }
-
-  let arch: SidecarArch;
-  let ridArch: string;
-  if (rawArch === 'arm64' || rawArch === 'aarch64') {
-    arch = 'aarch64';
-    ridArch = 'arm64';
-  } else if (rawArch === 'x64' || rawArch === 'x86_64' || rawArch === 'amd64') {
-    arch = 'x86_64';
-    ridArch = 'x64';
-  } else {
-    return {
-      supported: false,
-      reason: `Unsupported CPU architecture "${rawArch}". VS Code DB server v${options.version} supports arm64 and x64.`
-    };
-  }
-
-  const binaryName = os === 'windows' ? 'vscode-db-server.exe' : 'vscode-db-server';
+  const match=Object.entries(manifest.platforms).find(([,value])=>value.node===platform);
+  if(!match)return {supported:false,reason:`Unsupported operating system "${platform}".`};
+  const [ridOs,target]=match;
+  const ridArch=rawArch==='amd64'?'x64':Object.keys(manifest.architectures).find(
+    name=>name===rawArch||manifest.architectures[name as keyof typeof manifest.architectures]===rawArch);
+  if(!ridArch)return {supported:false,reason:`Unsupported CPU architecture "${rawArch}".`};
+  const arch=manifest.architectures[ridArch as keyof typeof manifest.architectures] as SidecarArch;
+  const os=target.folder as SidecarOs;
+  const binaryName='vscode-db-server'+target.extension;
   const asset = `vscode-db-server-${os}-${arch}.gz`;
   return {
     supported: true,

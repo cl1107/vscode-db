@@ -15,7 +15,8 @@ const {tmpdir}=require('node:os');
       vscodeExecutablePath:process.env.VSCODE_EXECUTABLE,
       extensionDevelopmentPath:resolve(__dirname,'..'),
       extensionTestsPath:resolve(__dirname,'vscode-suite.cjs'),
-      launchArgs:[workspace,'--disable-extensions','--skip-welcome','--skip-release-notes','--disable-workspace-trust','--user-data-dir',dir,'--extensions-dir',join(dir,'extensions')],
+      launchArgs:[workspace,'--use-inmemory-secretstorage',...(process.platform==='darwin'?['--use-mock-keychain']:[]),
+        '--disable-telemetry','--disable-updates','--disable-background-networking','--disable-extensions','--skip-welcome','--skip-release-notes','--disable-workspace-trust','--user-data-dir',dir,'--extensions-dir',join(dir,'extensions')],
       extensionTestsEnv
     });
   }finally{await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:150});}

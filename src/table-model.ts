@@ -1,7 +1,7 @@
 import type {Driver,ForeignKey} from './sidecar';
 import {positionOf,quoteIdent,quoteLiteral} from './dialect';
 export type Cell=string|null;
-export type TableColumn={name:string;typeName:string;primaryKey:boolean};
+export type TableColumn={name:string;typeName:string;generated?:boolean;primaryKey:boolean;resultKey?:'key'|'original'};
 export type TableData={columns:TableColumn[];rows:Cell[][];hasMore:boolean;offset:number};
 export type CellChange={row:number;column:number;value:Cell};
 type Key={column:string;value:string}[];
@@ -71,10 +71,12 @@ function str(v:unknown):string{if(typeof v!=='string')throw new Error('Invalid t
 export function decodePage(v:unknown):TableData{
   const {result,details,offset}=obj(v);
   const r=obj(result);
+  if(r.truncated!=null&&array(r.truncated).length)
+    throw new Error('Table page contains truncated values. Select fewer columns or fetch the full values before editing or exporting.');
   const metadata=array(obj(details).columns).map(obj);
   const columns=array(r.columns).map(c=>{
     const {name,typeName}=obj(c);const n=str(name);
-    return {name:n,typeName:str(typeName),primaryKey:metadata.some(m=>m.name===n&&m.primaryKey===true)};
+    return {name:n,typeName:str(typeName),...(metadata.some(m=>m.name===n&&m.generated===true)?{generated:true}:{}),primaryKey:metadata.some(m=>m.name===n&&m.primaryKey===true)};
   });
   if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0||typeof r.hasMore!=='boolean')throw new Error('Invalid table page metadata.');
   const rows=array(r.rows).map(row=>{
@@ -147,7 +149,7 @@ export function safeKeyType(s:string){
 }
 export function cellEditable(data:TableData,row:Cell[],column:number,supported=safeKeyType):boolean{
   const c=data.columns[column];
-  return Boolean(c&&!c.primaryKey&&supported(c.typeName)&&rowEditable(data,row));
+  return Boolean(c&&!c.generated&&!c.primaryKey&&supported(c.typeName)&&rowEditable(data,row));
 }
 export function buildEdits(data:TableData,changes:CellChange[],supported=safeKeyType):Update[]{
   const grouped=new Map<number,Update>();
@@ -191,7 +193,7 @@ export function rowEdits(data:TableData,changes:CellChange[],deleted:number[],in
     if(!entries.length)throw new Error('Fill at least one value for each new row.');
     return {kind:'insert',values:entries.map(({column,value})=>{
       const c=data.columns[column];
-      if(!c||!safeKeyType(c.typeName)||seen.has(column)||value.length>65_536||value.includes('\0'))throw new Error('Invalid inserted cell.');
+      if(!c||c.generated||!safeKeyType(c.typeName)||seen.has(column)||value.length>65_536||value.includes('\0'))throw new Error('Invalid inserted cell.');
       seen.add(column);
       return {column:c.name,value};
     })};

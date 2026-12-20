@@ -67,6 +67,35 @@ public sealed class ClickHouseProvider : DbProviderBase
         }).ToList();
     }
 
+    public override async Task<CompletionModel> GetCompletionModelAsync(DbConnection conn, DataSourceProfile source, CancellationToken ct)
+    {
+        const int max = DefaultMaxCompletionColumns;
+        var current = await QueryScalarStringAsync(conn, "SELECT currentDatabase()", ct).ConfigureAwait(false) ?? source.Database ?? "default";
+        var rows = await QueryRowsAsync(conn, $"""
+            SELECT database, table, name, type, is_in_primary_key, default_kind
+            FROM system.columns
+            ORDER BY database != currentDatabase(), database, table, position LIMIT {max + 1}
+            """, ct).ConfigureAwait(false);
+        var truncated = TrimOverflowColumns(rows, max, r => (r["database"]!, r["table"]!));
+        return new CompletionModel
+        {
+            DefaultSchema = current,
+            Truncated = truncated ? true : null,
+            Tables = rows.GroupBy(r => (Schema: r["database"]!, Name: r["table"]!))
+                .Select(g => new CompletionTable
+                {
+                    Schema = g.Key.Schema, Name = g.Key.Name,
+                    Columns = g.Select(r => new CompletionColumn
+                    {
+                        Name = r["name"]!, DataType = r["type"]!,
+                        Nullable = r["type"]!.StartsWith("Nullable(", StringComparison.Ordinal),
+                        PrimaryKey = r["is_in_primary_key"] is "1" or "true",
+                        HasDefault = !string.IsNullOrEmpty(r["default_kind"])
+                    }).ToList()
+                }).ToList()
+        };
+    }
+
     public override async Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
         var sLit = SqlDialect.QuoteLiteral(schema, Driver);

@@ -30,12 +30,12 @@ type State={
   runs:Run[];busy:boolean;runId?:string;statement?:number;detail?:Detail;
   tabs?:ResultTab[];output?:OutputLine[];canOpen?:boolean
 };
-type Metadata={kind:'metadata';runId:string;statement:number;keys?:boolean[];reason?:string};
+type Metadata={kind:'metadata';updatesOnly?:boolean;runId:string;statement:number;keys?:boolean[];reason?:string};
 type Cell={kind:'cell';label:string;value:string|null;cut?:number;runId:string;statement:number};
 type Inspection=Omit<Cell,'kind'>&{kind:'inspect';row:number;column:number};
 type GridSelection={rows:number[];columns:number[];anchor:{row:number;column:number};focus:{row:number;column:number}};
 type MenuState={x:number;y:number;rowHeader:boolean};
-type EditSession={id:string;cells:(string|null|false)[][];columns:{typeName:string;primaryKey:boolean;insertable:boolean}[];deletable:boolean[]};
+type EditSession={id:string;reasons?:(string|null)[];cells:(string|null|false)[][];columns:{typeName:string;primaryKey:boolean;insertable:boolean;resultKey?:'key'|'original';generated?:boolean}[];deletable:boolean[]};
 type Action={kind:'cell';row:number;column:number;expanded?:boolean;commit?:string|null}|{kind:'add'}|{kind:'delete';rows:number[]};
 type Active={row:number;column:number;initial?:string|null;dialog:boolean};
 type DraftChange={row:number;column:number;value:string|null};
@@ -318,7 +318,7 @@ function Results({tableMode}:{tableMode:boolean}){
     if(action.kind==='delete'){
       const rows=action.rows;
       if(rows.some(row=>row<pageLength&&!edit.deletable[row])){
-        setError('Delete requires complete rows and supported primary keys.');
+        setError('Delete requires complete rows and a supported primary or unique key.');
         return;
       }
       updateDraft({...draft,added:draft.added.filter(row=>!rows.includes(row)),
@@ -333,7 +333,8 @@ function Results({tableMode}:{tableMode:boolean}){
     if(!field)return;
     if(row<pageLength?edit.cells[row]?.[column]===false:!field.insertable){
       openValue(row,column);
-      setError('This cell is read-only. Check the primary key, column type and capture limit.');
+      setError(edit.reasons?.[row]??(field.generated?'Generated columns are read-only.':
+        field.primaryKey||field.resultKey==='key'?'Columns used to identify a row are read-only.':'This column type does not support editing.'));
       return;
     }
     if(action.commit!==undefined){
@@ -639,7 +640,7 @@ function Results({tableMode}:{tableMode:boolean}){
         {!chart&&<ResultButton icon="search" label="Search" aria-pressed={searchOpen} onClick={()=>searchOpen?closeSearch():setSearchOpen(true)}/>}
         {table&&<button disabled={busy} onClick={()=>send('ddl')}>DDL</button>}
         {detail.editable&&(!matching?.reason||edit)&&<>
-          <ResultButton icon="add" label="Add Row" disabled={busy||draft.added.length>=10} onClick={()=>{setChart(false);perform({kind:'add'});}}/>
+          <ResultButton icon="add" label="Add Row" disabled={busy||matching?.updatesOnly||draft.added.length>=10} onClick={()=>{setChart(false);perform({kind:'add'});}}/>
           <ResultButton icon="revert" label="Revert" disabled={busy||!editing} onClick={()=>{
             if(table){updateDraft(emptyDraft);setActive(undefined);setSelection(undefined);}
             else send('discardEdits',{editId:edit?.id});

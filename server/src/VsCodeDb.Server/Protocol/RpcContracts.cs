@@ -72,6 +72,7 @@ public sealed record CutCell
 
 public sealed record QueryResultPayload
 {
+    [JsonIgnore] public long EstimatedBytes { get; init; } = 128;
     [JsonPropertyName("columns")] public List<ColumnMeta>? Columns { get; init; }
     [JsonPropertyName("rows")] public List<List<string?>>? Rows { get; init; }
     [JsonPropertyName("hasMore")] public bool? HasMore { get; init; }
@@ -89,6 +90,7 @@ public sealed record ExecutionOutcome
 
 public sealed record DetailColumn
 {
+    public bool? Generated { get; init; }
     [JsonPropertyName("name")] public string Name { get; init; } = "";
     [JsonPropertyName("dataType")] public string DataType { get; init; } = "";
     [JsonPropertyName("nullable")] public bool Nullable { get; init; }
@@ -101,6 +103,7 @@ public sealed record DetailIndex
 {
     [JsonPropertyName("name")] public string Name { get; init; } = "";
     [JsonPropertyName("unique")] public bool Unique { get; init; }
+    [JsonPropertyName("incomplete")] public bool Incomplete { get; init; }
     [JsonPropertyName("columns")] public List<string> Columns { get; init; } = [];
     [JsonPropertyName("key")] public string? Key { get; init; }
 }
@@ -124,6 +127,7 @@ public sealed record TriggerMeta
 
 public sealed record TableDetails
 {
+    [JsonPropertyName("engine")] public string? Engine { get; init; }
     [JsonPropertyName("comment")] public string? Comment { get; init; }
     [JsonPropertyName("columns")] public List<DetailColumn> Columns { get; init; } = [];
     [JsonPropertyName("indexes")] public List<DetailIndex> Indexes { get; init; } = [];

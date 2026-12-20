@@ -8,8 +8,9 @@ import {createMessageConnection, StreamMessageReader, StreamMessageWriter} from 
 import {executeInAgentSession,supportsAgentSql,type AgentCommand,type AgentCredentials,type AgentSqlInput} from './agent/sidecar-sql';
 import {AgentError} from './agent/protocol';
 
-export const VERSION = '1.0.0';
-export const PROTOCOL = 1;
+import manifest from './server-platforms.json';
+export const VERSION = manifest.version;
+export const PROTOCOL = 2;
 export const drivers = ['oracle', 'sqlite', 'postgres', 'mysql', 'sqlServer', 'clickhouse'] as const;
 export type Driver = typeof drivers[number];
 export type ServerDriver = Exclude<Driver,'sqlite'>;
@@ -18,7 +19,7 @@ export type Color = typeof colors[number];
 export type SshAuth = 'password'|'keyPair'|'openSsh';
 /** SSH tunnel of a server data source: the database host/port are reached from the SSH host. */
 export type Ssh = {enabled:boolean; host:string; port?:number; user:string; auth:SshAuth; keyFile:string};
-type Base = {id: string; name: string; readOnly: boolean; color?:Color; comment?:string};
+type Base = {options?:{transaction?:string;defaultSchema?:string};id: string; name: string; readOnly: boolean; color?:Color; comment?:string};
 export type Source = Base & (
   {driver:'sqlite'; file:string} |
   {driver:ServerDriver; host:string; port:number; database:string; user:string; ssl:'prefer'|'verifyFull'; ssh?:Ssh}
@@ -58,14 +59,14 @@ export type Outcome = {kind:'rows'; sql:string; grid:Grid} | {kind:'affected'; s
 export type PlanNode = {parent:number|null; operation:string; params:string; properties:{name:string;value:string}[]};
 export type Grant = {grantee:string; grantor:string|null; privilege:string; grantable:boolean};
 export type SourceFolder = {id:string; name:string; order:number; sources:string[]};
-export type DetailColumn = {name:string; dataType:string; nullable:boolean; default:string|null; primaryKey:boolean; comment:string|null};
-export type DetailIndex = {name:string; unique:boolean; columns:string[]; key:'primary'|'unique'|null};
+export type DetailColumn = {generated?:boolean; name:string; dataType:string; nullable:boolean; default:string|null; primaryKey:boolean; comment:string|null};
+export type DetailIndex = {name:string; unique:boolean; incomplete?:boolean; columns:string[]; key:'primary'|'unique'|null};
 export type ForeignKey = {schema:string; table:string; columns:string[]; refSchema:string; refTable:string; refColumns:string[]};
-export type TableDetails = {comment:string|null; columns:DetailColumn[]; indexes:DetailIndex[]; foreignKeys:ForeignKey[]};
+export type TableDetails = {engine?:string; comment:string|null; columns:DetailColumn[]; indexes:DetailIndex[]; foreignKeys:ForeignKey[]};
 export type CompletionTable = {schema:string; name:string; kind:string; columns:{name:string;dataType:string;nullable:boolean;primaryKey:boolean;hasDefault:boolean}[]};
 export type CompletionModel = {defaultSchema:string; tables:CompletionTable[]; foreignKeys:ForeignKey[]; truncated?:boolean};
 export type ObjectRpcCommand = 'db_table_details'|'db_schema_objects'|'db_object_ddl';
-export type TableRpcCommand = 'db_table_page'|'db_apply_edits'|'db_ddl'|'db_table_details'|'cancel_request';
+export type TableRpcCommand = 'db_table_page'|'db_apply_edits'|'db_apply_result_edits'|'db_ddl'|'db_table_details'|'cancel_request';
 type Statement = {text:string; from:number; to:number};
 
 export function record(x:unknown): x is Record<string, unknown> {
@@ -122,7 +123,12 @@ function safeSource(raw:unknown):Source {
   const id=str(field(raw,'id')), name=str(field(raw,'name')), driver=field(raw,'driver');
   const readOnly=flag(field(raw,'readOnly'));
   const colorValue=field(raw,'color'), commentValue=field(raw,'comment');
+  const settings=field(raw,'options');
   const extra={
+    ...(record(settings)?{options:{
+      ...(typeof settings.transaction==='string'?{transaction:settings.transaction}:{}),
+      ...(typeof settings.defaultSchema==='string'?{defaultSchema:settings.defaultSchema}:{})
+    }}:{}),
     ...(colors.includes(colorValue as Color)?{color:colorValue as Color}:{}),
     ...(typeof commentValue==='string'&&commentValue?{comment:commentValue}:{})
   };
@@ -143,12 +149,13 @@ function matchesSavedProfile(raw:unknown,source:Source) {
 }
 export function decodeTableDetails(raw:unknown):TableDetails {
   return {
+    ...(typeof field(raw,'engine')==='string'?{engine:str(field(raw,'engine'))}:{}),
     comment:opt(field(raw,'comment')),
     columns:list(field(raw,'columns'),x=>({name:str(field(x,'name')),dataType:str(field(x,'dataType')),nullable:flag(field(x,'nullable')),
-      default:opt(field(x,'default')),primaryKey:flag(field(x,'primaryKey')),comment:opt(field(x,'comment'))})),
+      ...(field(x,'generated')===true?{generated:true}:{}),default:opt(field(x,'default')),primaryKey:flag(field(x,'primaryKey')),comment:opt(field(x,'comment'))})),
     indexes:list(field(raw,'indexes'),x=>{
       const key=field(x,'key');
-      return {name:str(field(x,'name')),unique:flag(field(x,'unique')),columns:list(field(x,'columns'),str),key:key==='primary'||key==='unique'?key:null};
+      return {name:str(field(x,'name')),unique:flag(field(x,'unique')),...(field(x,'incomplete')===true?{incomplete:true}:{}),columns:list(field(x,'columns'),str),key:key==='primary'||key==='unique'?key:null};
     }),
     foreignKeys:list(field(raw,'foreignKeys'),foreignKey)
   };
@@ -171,11 +178,11 @@ function planNode(x:unknown):PlanNode {
 }
 export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; workspaceStorage?:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
-type Command = AgentCommand|'db_sources'|'db_save_sources'|'db_set_password'|'db_connect'|'db_disconnect'|'db_test'|
-  'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_result'|'db_release_console'|'db_connected'|'db_completion'|
+type Command = AgentCommand|'db_sources'|'db_change_source'|'db_connect'|'db_disconnect'|'db_test'|
+  'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_console'|'db_connected'|'db_completion'|
   'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|'db_history'|
   'db_remove_history'|'db_explain'|'db_databases'|'db_create_database'|'db_drop_database'|'db_table_grants'|
-  'db_source_folders'|'db_save_source_folders'|'db_test_tunnel'|'db_set_ssh_secret'|'db_trust_ssh_host'|TableRpcCommand|ObjectRpcCommand;
+  'db_source_folders'|'db_save_source_folders'|'db_test_tunnel'|'db_trust_ssh_host'|TableRpcCommand|ObjectRpcCommand;
 
 // Check Content-Length before vscode-jsonrpc can buffer an arbitrarily large frame.
 export class RpcFrameGuard extends Transform {
@@ -218,6 +225,11 @@ export class Sidecar {
   #ready?: Promise<void>;
   #request=0;
   #generation=0;
+  #readDrivers=new Set<string>();
+  #writeDrivers=new Set<string>();
+  #catalogRevision=0;
+  get catalogRevision(){return this.#catalogRevision;}
+  invalidateCatalog(){this.#catalogRevision++;}
   #disposed=false;
   #exiting?:Promise<void>;
   #transportError?:Error;
@@ -271,17 +283,28 @@ export class Sidecar {
     child.once('exit',()=>{if(this.#child===child)this.close();});
     client.onClose(()=>{if(this.#client===client)this.close();});
     client.listen();
-    const info=await this.#send('initialize',{protocol:PROTOCOL},15_000);
+    const info=await this.#send('initialize',{protocol:PROTOCOL},15_000,true);
     if (field(info,'protocol')!==PROTOCOL || field(info,'version')!==VERSION || field(info,'engine')!=='vscode-db-server')
       throw new Error(`Expected vscode-db-server ${VERSION}, protocol ${PROTOCOL}.`);
+    this.#readDrivers=new Set(list(field(info,'agentRead'),str));
+    this.#writeDrivers=new Set(list(field(info,'agentWrite'),str));
   }
-  async #send(method:string,args:Args,ms:number,stopOnTimeout=true):Promise<unknown> {
+  async #send(method:string,args:Args,ms:number,stopOnTimeout=false):Promise<unknown> {
     const client=this.#client;
     if (!client) throw new Error('VS Code DB server is not running.');
+    // Bind cancellation to this client. A restarted server may reuse request numbers.
+    const params=method==='invoke'&&args.cmd!=='cancel_request'&&record(args.args)?args.args:undefined;
+    const request=params?(typeof params.request==='number'?params.request:this.nextRequestId()):undefined;
+    if(params)args={...args,args:{...params,request}};
     let timer:NodeJS.Timeout|undefined;
     try {
       return await Promise.race([client.sendRequest<unknown>(method,args),new Promise<never>((_,reject)=>{
-        timer=setTimeout(()=>{reject(new Error(stopOnTimeout?'VS Code DB server timed out and was stopped. Retry the command.':'VS Code DB agent request timed out.'));if(stopOnTimeout)this.close();},ms);
+        timer=setTimeout(()=>{
+          reject(new Error(stopOnTimeout?'Database server startup timed out.':'Database request timed out. Check for changes before retrying a write.'));
+          if(this.#client!==client)return;
+          if(stopOnTimeout)this.close();
+          else if(request!==undefined)void this.#send('invoke',{cmd:'cancel_request',args:{id:request}},2500).catch(()=>{});
+        },ms);
       })]);
     } catch(error){throw this.#transportError??error;} finally {clearTimeout(timer);}
   }
@@ -292,21 +315,21 @@ export class Sidecar {
     await this.start();
     return list(await this.#invoke('db_sources'),safeSource);
   }
-  async saveSource(source:Source) {
+  async saveSource(source:Source,expected?:Source|null) {
     return this.#queue(async()=>{
       const sources=await this.sources();
       const old=sources.find(x=>x.id===source.id);
       if(old)await this.#invoke('db_disconnect',{id:source.id,wholeSource:true});
-      const next=old?sources.map(x=>x.id===source.id?source:x):[...sources,source];
-      await this.#invoke('db_save_sources',{sources:next});
+      this.invalidateCatalog();
+      await this.#invoke('db_change_source',{id:source.id,expected:expected===undefined?old??null:expected,source});
     });
   }
-  async removeSource(id:string) {
+  async removeSource(id:string,expected?:Source) {
     return this.#queue(async()=>{
       const sources=await this.sources();
       await this.#invoke('db_disconnect',{id,wholeSource:true});
-      await this.#invoke('db_set_password',{id,password:null,save:false});
-      await this.#invoke('db_save_sources',{sources:sources.filter(x=>x.id!==id)});
+      this.invalidateCatalog();
+      await this.#invoke('db_change_source',{id,expected:expected??sources.find(s=>s.id===id)??null,source:null});
     });
   }
   #queue<T>(fn:()=>Promise<T>):Promise<T> {
@@ -324,15 +347,14 @@ export class Sidecar {
     return str(await this.#invoke('db_test_tunnel',{source,sshSecret:sshSecret??null}));
   }
   /** Records the SSH host key that made the last connection of `id` fail in ~/.ssh/known_hosts. */
-  async trustSshHost(id:string) {
+  async trustSshHost(source:Source,fingerprint:string) {
+    if(source.driver==='sqlite'||!source.ssh?.enabled)throw new Error('SSH is not configured.');
     await this.start();
-    await this.#invoke('db_trust_ssh_host',{id});
+    await this.#invoke('db_trust_ssh_host',{id:source.id,host:source.ssh.host.trim(),port:source.ssh.port??22,fingerprint});
   }
   async connect(source:Source,password?:string,sshSecret?:string) {
     await this.start();
-    if (source.driver!=='sqlite') await this.#invoke('db_set_password',{id:source.id,password:password??null,save:false});
-    if (sshNeedsSecret(source)) await this.#invoke('db_set_ssh_secret',{id:source.id,secret:sshSecret??null,save:false});
-    await this.#invoke('db_connect',{id:source.id});
+    await this.#invoke('db_connect',{id:source.id,source,password:password??null,sshSecret:sshSecret??null});
   }
   /** Connects to another database of the same server (PostgreSQL): `<id>:<database>`. */
   async connectTarget(target:string) {
@@ -371,9 +393,9 @@ export class Sidecar {
     await this.start();
     return list(await this.#invoke('db_source_folders'),x=>({id:str(field(x,'id')),name:str(field(x,'name')),order:num(field(x,'order')),sources:list(field(x,'sources'),str)}));
   }
-  async saveSourceFolders(folders:SourceFolder[]) {
+  async saveSourceFolders(folders:SourceFolder[],expected:SourceFolder[]=[]) {
     await this.start();
-    await this.#invoke('db_save_source_folders',{folders});
+    await this.#invoke('db_save_source_folders',{folders,expected});
   }
   async removeHistory(id:string,texts?:string[]) {
     await this.start();
@@ -422,7 +444,7 @@ export class Sidecar {
   }
   async tableCommand(cmd:TableRpcCommand,args:Args):Promise<unknown> {
     await this.start();
-    return this.#invoke(cmd,args,cmd==='db_table_page'||cmd==='db_apply_edits'?120_000:30_000);
+    return this.#invoke(cmd,args,cmd==='db_table_page'||cmd==='db_apply_edits'||cmd==='db_apply_result_edits'?120_000:30_000);
   }
   nextRequestId() {return ++this.#request;}
   async connected(id:string) {
@@ -431,7 +453,7 @@ export class Sidecar {
   }
   async completionData(args:Args) {
     const id=str(args.id);
-    if(!await this.connected(id))return null;
+    if(!this.running||!list(await this.#send('invoke',{cmd:'db_connected',args:{}},3000,false),str).includes(id))return null;
     return this.#invoke('db_completion',{id});
   }
   async setManual(id:string,manual:boolean,console?:string) {
@@ -446,6 +468,7 @@ export class Sidecar {
     if(this.running)await this.#invoke('db_release_console',{console,id});
   }
   async disconnect(id:string) {
+    this.invalidateCatalog();
     if(this.running)await this.#invoke('db_disconnect',{id,wholeSource:true});
   }
   async query(input:{id:string;text:string;from:number;to:number;maxRows:number;maxStatements?:number;schema?:string;console?:string;manual?:boolean;capture?:{rows:number;cellUnits:number}},signal?:AbortSignal) {
@@ -471,12 +494,10 @@ export class Sidecar {
       return list(data,outcome);
     } finally {
       signal?.removeEventListener('abort',cancel);
-      if(this.running)for(const sql of statements) {
-        await this.#invoke('db_release_result',{id,statement:sql.text,schema:schema??null,...(console?{console}:{})}).catch(()=>{});
-      }
+      if(statements.some(s=>/\b(create|alter|drop|rename|attach|detach)\b/i.test(s.text)))this.invalidateCatalog();
     }
   }
-  supportsAgentSql(source:Source,write:boolean) {return this.running&&supportsAgentSql(source,write);}
+  supportsAgentSql(source:Source,write:boolean) {return this.running&&(write?this.#writeDrivers:this.#readDrivers).has(source.driver)&&supportsAgentSql(source,write);}
   async executeAgentSql(source:Source,input:AgentSqlInput,credentials:AgentCredentials,signal:AbortSignal,authorize:()=>Promise<void>) {
     const unavailable=()=>new AgentError('SQL_UNAVAILABLE','This profile has no supported isolated SQL session.');
     if(!this.supportsAgentSql(source,input.write))throw unavailable();
@@ -505,6 +526,7 @@ export class Sidecar {
   close() {
     const client=this.#client,child=this.#child;
     this.#client=undefined;this.#child=undefined;this.#ready=undefined;
+    this.invalidateCatalog();
     this.#generation++;
     client?.dispose();
     if (child && child.exitCode===null && child.signalCode===null) {

@@ -14,14 +14,14 @@ const unsupported=()=>new AgentError('SQL_UNSUPPORTED','No supported isolated SQ
 const cancelled=()=>new AgentError('CANCELLED','Agent request cancelled before SQL was sent.');
 
 /**
- * Native .NET 11 vscode-db-server supports isolated writable Agent sessions across all 6 drivers,
+ * Native .NET 11 vscode-db-server supports isolated writable Agent sessions on single-statement drivers,
  * and database-enforced read-only Agent sessions on drivers with true engine-level read-only guarantees
  * (SQLite, PostgreSQL, MySQL/MariaDB, Oracle, ClickHouse).
- * SQL Server only supports ApplicationIntent routing hints (not enforced read-only), so read-only mode fails closed.
+ * SQL Server cannot guarantee a single statement per batch or enforce read-only routing.
  */
 export function supportsAgentSql(source:Source,write:boolean) {
   if(write&&source.readOnly)return false;
-  if(!write&&source.driver==='sqlServer')return false;
+  if(source.driver==='sqlServer')return false;
   if(source.driver==='sqlite')return isAbsolute(source.file);
   if(source.driver==='oracle'&&!source.database.trim())return false;
   if(![source.host,source.database,source.user].every(s=>s.length<=1024&&!/[\u0000-\u001f\u007f]/u.test(s)))return false;

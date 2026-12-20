@@ -147,7 +147,9 @@ function parseDraft(value:unknown,id:string):{source:Source;password?:string;ssh
     const keyFile=get('sshKeyFile').trim();
     if(!sshHost)throw new Error('Enter an SSH tunnel host.');
     if(!Number.isInteger(sshPort)||sshPort<1||sshPort>65535)throw new Error('Enter an SSH port between 1 and 65535.');
-    if(auth!=='openSsh'&&!sshUser)throw new Error('Enter an SSH username.');
+    if(serverDriver==='oracle'&&(!endpoint.host||endpoint.database.startsWith('(')))
+      throw new Error('For Oracle over SSH use a service name, SID or Easy Connect host. TNS aliases and descriptors cannot be forwarded.');
+    if(!sshUser)throw new Error('Enter an SSH username.');
     if(auth==='keyPair'&&!keyFile)throw new Error('Choose an SSH private key file.');
     ssh={enabled:true,host:sshHost,port:sshPort,user:sshUser,auth,keyFile};
     const rawSecret=get('sshSecret');

@@ -379,3 +379,103 @@ test('Result export keeps numeric digits and transposes headers, row numbers and
   assert.equal(extractResult(grid,'tsv',target,layout),'#\t1\t2\nid\t9007199254740993\t2\ncode\t001\t');
   assert.throws(()=>extractResult({...grid,columns:[grid.columns[0],grid.columns[0]]},'json',target,layout),/distinct column aliases/);
 });
+
+test('MySQL result selection uses complete keys or all originals, never the first displayed column',async()=>{
+  const {resultSelect,resultEditTarget,resultEditCells,resultUpdates}=loadResultModule('result-edit.ts');
+  const {decodeTableDetails}=loadResultModule('sidecar.ts');
+  const sql="select * from livebos.txtdm where FLDM like '%account_opening_type%';";
+  const columns=['FLDM','FLMC','IBM','CBM','NOTE','FLAG','TYPE','CATEGORY'].map(name=>({
+    name,dataType:name==='FLAG'?'tinyint(1)':'varchar(128)',nullable:true,primaryKey:false,default:null,comment:null
+  }));
+  const raw={columns,engine:'InnoDB',indexes:[],comment:null,foreignKeys:[]};
+  const source={id:'mysql-fixture',driver:'mysql'};
+  const db={tables:async()=>[{name:'txtdm',kind:'table'}],tableDetails:async()=>decodeTableDetails(raw)};
+  const grid={columns,rows:['1','2'].map(id=>['account_opening_type','same',id,'code',null,'1','type','group']),cutCells:[]};
+  const select=(text=sql,out=grid)=>resultEditTarget({source,db},resultSelect(text,'mysql'),out);
+  assert.equal(resultSelect('SELECT count(*) FROM livebos.txtdm','mysql'),undefined);
+  assert.equal(resultSelect('SELECT * FROM livebos.txtdm JOIN other USING (FLDM)','mysql'),undefined);
+  const data={...grid,...await select(),offset:0};
+  const cells=()=>resultEditCells(data,grid,'mysql').cells;
+  const [edit]=resultUpdates(data,cells(),[{row:1,column:4,value:"it's new"}],'mysql');
+  assert.deepEqual(edit.key.map(k=>k.value),grid.rows[1]);
+  assert.ok(data.columns.every(c=>c.resultKey==='original'));
+  grid.cutCells=[{row:1,column:7,length:800}];
+  assert.ok(cells()[1].every(x=>x===false));
+  grid.cutCells=[];
+  grid.rows.push(grid.rows[1]);
+  assert.ok(cells()[1].every(x=>x===false));
+  grid.rows.pop();
+  raw.engine='MyISAM';
+  await assert.rejects(select(),/InnoDB/);
+  raw.engine='InnoDB';
+  const index={name:'u',unique:true,key:'unique',columns:['FLDM','IBM']};
+  raw.indexes=[index];
+  const keys=async()=> (await select()).columns.filter(c=>c.resultKey==='key').map(c=>c.name);
+  assert.deepEqual(await keys(),['FLDM','IBM']);
+  index.incomplete=true;
+  assert.deepEqual(await keys(),[]);
+  index.incomplete=false;
+  index.columns=['NOTE'];
+  assert.deepEqual(await keys(),[]);
+  index.columns=['IBM'];
+  assert.deepEqual(await keys(),['IBM']);
+  columns[0].primaryKey=columns[2].primaryKey=true;
+  assert.deepEqual(await keys(),['FLDM','IBM']);
+  raw.indexes=[];
+  await assert.rejects(select('select FLDM from livebos.txtdm',{columns:[columns[0]],rows:[['a']]}),/every supported primary key/);
+  columns[0].dataType='blob';
+  await assert.rejects(select(),/primary key contains a type/);
+  columns[0].primaryKey=columns[2].primaryKey=false;
+  await assert.rejects(select(),/Cannot safely match/);
+});
+
+test('keyless SQL Results save only the original SQLite row and retain stale drafts',
+  {skip:!process.env.VSCODE_DB_SERVER_BINARY,timeout:15_000},async()=>{
+    const dir=await mkdtemp(join(tmpdir(),'result-original-'));
+    const file=join(dir,'test.sqlite');
+    const {view,panels,getState}=workbenchFixture(dir);
+    const db=new Sidecar({binary:process.env.VSCODE_DB_SERVER_BINARY,storage:join(dir,'storage')});
+    const source={id:'test',name:'Fixture',driver:'sqlite',file,readOnly:false};
+    const exec=sql=>execFileSync('sqlite3',[file,sql],{encoding:'utf8'}).trim();
+    const sql="select * from main.txtdm where FLDM like '%account_opening_type%';";
+    const query=text=>db.query({id:source.id,text,from:0,to:text.length,maxRows:10,capture:{rows:10,cellUnits:512}});
+    try{
+      exec("CREATE TABLE txtdm(FLDM TEXT, IBM INT, NOTE TEXT, \"a\"\"b\" TEXT);"+
+        "INSERT INTO txtdm VALUES('account_opening_type',1,NULL,'a'),('account_opening_type',2,NULL,'a');");
+      await db.saveSource(source);
+      await db.connect(source);
+      const show=async text=>view.show('file','test.sql',source.name,await query(text),10,'sqlite',
+        {db,source,revision:db.revision,beforeWrite(){},refresh:async s=>(await query(s))[0].grid,onSaved(){}});
+      await show(sql);
+      const [panel]=panels;
+      const send=(kind,payload)=>panel.send({kind,runId:getState(panel).runId,statement:0,...payload});
+      const current=()=>getState(panel).detail.edit;
+      await send('edit');
+      assert.equal(current().cells[1][2],null);
+      assert.deepEqual(current().deletable,[false,false]);
+      await send('saveEdits',{editId:current().id,changes:[{row:1,column:2,value:"x'y"},{row:1,column:3,value:'b'}]});
+      assert.equal(current(),undefined,JSON.stringify(panel.messages.at(-1)));
+      const rows=()=>exec('SELECT IBM,NOTE,"a""b" FROM txtdm ORDER BY IBM');
+      assert.equal(rows(),"1||a\n2|x'y|b");
+      await send('edit');
+      const draft=current().id;
+      exec("UPDATE txtdm SET NOTE='concurrent' WHERE IBM=2");
+      await send('saveEdits',{editId:draft,changes:[{row:0,column:3,value:'new'},{row:1,column:3,value:'new'}]});
+      assert.equal(current().id,draft);
+      assert.match(panel.messages.at(-1).message,/changed 0/);
+      assert.equal(rows(),"1||a\n2|concurrent|b");
+      await send('discardEdits',{editId:draft});
+      exec("UPDATE txtdm SET NOTE=printf('%0600d',1) WHERE IBM=2");
+      await show(sql);
+      await send('edit');
+      assert.ok(current().cells[1].every(x=>x===false));
+      assert.match(current().reasons[1],/truncated/);
+      await send('discardEdits',{editId:current().id});
+      await show('SELECT count(*) FROM txtdm');
+      assert.equal(getState(panel).detail.editable,false);
+    }finally{
+      view.dispose();
+      await db.stop();
+      await rm(dir,{recursive:true,force:true});
+    }
+  });

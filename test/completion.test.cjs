@@ -53,6 +53,9 @@ test('provider uses only bound datasource and reuses its cached model',async()=>
  assert.deepEqual(await labels(),['order_id','total']);
  assert.deepEqual(await labels(),['order_id','total']);
  assert.deepEqual(engine.calls,[{id:'fixture'}]);
+ engine.catalogRevision=1;
+ engine.completionData=async()=>null;
+ assert.deepEqual(await labels(),[]);
  assert.equal(statusMessages.length,0);
  disposable.dispose();
 });

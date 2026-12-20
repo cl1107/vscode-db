@@ -32,6 +32,7 @@ public interface IDbProvider
     /// True only when the database engine/driver itself enforces read-only semantics
     /// (not merely client-side keyword filtering or read-replica routing hints).
     /// </summary>
+    bool SupportsSingleAgentStatement => Driver != "sqlServer";
     bool SupportsEnforcedReadOnly { get; }
 
     Task<DbConnection> OpenConnectionAsync(ConnectionContext ctx, CancellationToken ct);
@@ -83,5 +84,6 @@ public interface IDbProvider
         string schema,
         string table,
         List<TableEdit> edits,
-        CancellationToken ct);
+        CancellationToken ct,
+        List<string>? resultKey = null);
 }

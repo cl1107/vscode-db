@@ -14,9 +14,16 @@
 
 ### 连接与工作区管理
 - **多驱动连接表单**：独立连接配置页，测试连接使用隔离进程且失败时保留输入，支持复制连接、连接配色（如红色标识生产库，同步显示在树图标和状态栏）、备注与文件夹分组。
-- **内置 SSH 隧道**：支持 OpenSSH config / agent、私钥和密码认证，凭据存储在 VS Code SecretStorage，提供 **Test SSH Tunnel** 与未知主机指纹确认。
+- **内置 SSH 隧道**：支持默认本地密钥、指定私钥和密码认证，需明确提供 SSH 用户名，不读取 OpenSSH config 或 agent，凭据存储在 VS Code SecretStorage，提供 **Test SSH Tunnel** 与未知主机指纹确认。
 - **工作区连接作用域**：支持按工作区关联连接（**Choose Connection Scope…** / **Link Connections…**）、设置工作区默认连接（**Set as Workspace Default**），并按工作区记住各连接最近选择的 Schema。
 - **Oracle 连接支持**：支持 Service Name、Easy Connect、TNS Alias 与完整 TNS 描述符；可通过 `vscode-db.oracleTnsAdmin` 或 `TNS_ADMIN` 指定 `tnsnames.ora` 目录。
+
+### 连接和执行限制
+
+- 扩展使用服务协议 v2。自行指定 `vscode-db.serverPath` 时请同步重新构建服务。SQLite 只打开已有文件，文件被移动后请更新路径。
+- 其他窗口修改连接后，先回滚待处理事务，断开并刷新连接，再按新配置连接。迁入的手动事务配置首次执行前需明确启用 **Manual Commit**。
+- SQL Server 和 Oracle 的只读配置支持浏览目录，禁用 GUI 自定义 SQL 和 Explain。SQL Server 暂不支持 Agent SQL。切换 SQL Server 或 ClickHouse 的执行环境受限时，请选默认值并在 SQL 中写明限定名。Oracle 通过 SSH 连接时请使用主机和端口，不能搭配 TNS 别名或完整描述符。
+- 表格编辑十进制数请用小数点，不使用分组符。表格整页和 SQL 整批结果分别限制在约 32 MiB，包含 JSON 转义开销。超限时缩小页大小或减少列。批次中已返回的写入可能已提交，先检查执行结果再重试。
 
 ### 对象浏览器
 - **完整对象树**：按连接 → Schema → 表 / 视图 → 字段展开，支持查看索引、主键/唯一约束、外键、触发器、存储过程/函数、序列、Oracle 包与表权限（**Grants**），对象定义以只读文档打开。
@@ -36,7 +43,7 @@
 ### 表数据与 SQL 结果工作台
 - **表数据视图**：服务端分页、排序与组合筛选（等值、范围、前缀/包含、`NULL`），支持按外键跳转关联表记录（**Open referenced rows**）。
 - **独立 SQL Results 面板**：按 SQL 文档自动切换与隔离，支持多结果标签（固定、重命名、批量关闭）、本地搜索/排序/筛选、列选择器、选区聚合统计（Count / Sum / Avg / Min / Max）、侧栏详情（**Record** / **Value** / **Aggregates**）与图表（柱状图、折线图）。
-- **内联数据编辑**：在可写连接下支持表数据及含完整主键的单表 `SELECT` 结果编辑，支持改值、新增行、删除行、JSON 格式化校验、大窗口编辑、单格/单行撤销与显式提交。
+- **内联数据编辑**：在可写连接下支持表数据及单表 `SELECT` 结果编辑，支持改值、新增行、删除行、JSON 格式化校验、大窗口编辑、单格/单行撤销与显式提交。
 - **多格式复制与导出**：支持导出或复制可见行、选中行及全部已捕获行为 CSV、TSV、JSON、Markdown、One-Row、SQL `INSERT` / `UPDATE` / `DELETE` 与 `WHERE` 子句。
 
 ### 诊断与可视化
@@ -78,7 +85,7 @@
 | SQL 编辑器 | `Cmd+Enter` | `Ctrl+Enter` | 运行选区或光标所在 SQL |
 | SQL 编辑器 | `Cmd+Shift+E` | `Ctrl+Shift+E` | 查看当前语句 Explain Plan |
 | SQL 编辑器 | `Shift+Option+F` | `Shift+Alt+F` | 格式化 SQL |
-| 结果 / 表网格 | `F2` / 双击 | `F2` / 双击 | 编辑单元格（可写连接且含完整主键） |
+| 结果 / 表网格 | `F2` / 双击 | `F2` / 双击 | 编辑可安全定位的普通单元格 |
 | 结果 / 表网格 | `Shift+Enter` | `Shift+Enter` | 打开单元格大编辑窗口 |
 | 结果 / 表网格 | `Cmd+Enter` | `Ctrl+Enter` | 提交暂存的数据变更 |
 | 结果网格 | `Cmd+F` | `Ctrl+F` | 在当前页结果中搜索与过滤 |
@@ -105,7 +112,8 @@
 ## 安全与使用说明
 
 - **凭据与本地存储**：数据库密码与 SSH 密钥口令仅保存在 VS Code SecretStorage，仅在调用时传递给本地 sidecar，不会回传到表单或写入项目仓库。连接配置、Console 文件与查询历史均存于扩展本地存储。请勿将凭据写入 SQL 或连接描述符。
-- **只读与写入边界**：连接默认只读，需显式开启可写才允许编辑数据；修改或删除已有行要求普通表且具备完整主键。保存前会复查当前行，但复查与写入并非原子操作，不可替代数据库并发控制。
+- **只读与写入边界**：连接默认只读。使用可写连接，在自动提交模式下单独执行单表查询，双击普通单元格或按 `F2`，修改后点击 **Submit** 并确认。聚合和 JOIN 结果只读。
+- **结果行定位**：优先使用完整主键。MySQL InnoDB 与 SQLite 普通表还支持完整的唯一索引（包括复合索引）。没有可用键时，单表 `SELECT *` 可用完整原行更新普通单元格，不能新增或删除行。此时可能需要扫描整表。保存时在事务内检查原值和匹配数，找不到唯一匹配、原值不符或结果被截断时请重新查询。没有稳定键时无法区分值完全相同的删除后重建行。
 - **事务隔离**：PostgreSQL 的独立 SQL Console 支持各自隔离的手动事务；Oracle、MySQL 与 SQLite 的手动事务按连接共享。保存独立表数据编辑前请先结束 SQL 手动事务。
 - **结果快照与导出**：SQL Results 基于单次执行的内存快照（受 `captureRows` 与 `captureCellUnits` 上限约束，超长单元格会标注截断，关闭扩展后释放）；表数据完整 CSV 导出采用分批读取、可取消，不提供事务一致性快照。
 - **工作区连接行为**：**Remove from Workspace** 仅解除当前工作区的关联与 SQL 绑定，保留全局连接、Console 与历史；**Delete Connection from All Workspaces…** 会彻底删除共享连接与凭据。

@@ -13,7 +13,7 @@ using VsCodeDb.Server.Tunnel;
 /// </summary>
 public sealed class RpcDispatcher
 {
-    public const int ProtocolVersion = 1;
+    public const int ProtocolVersion = 2;
     public const string ServerVersion = "1.0.0";
 
     private readonly ProfileStore _profiles;
@@ -49,6 +49,8 @@ public sealed class RpcDispatcher
                 version = ServerVersion,
                 engine = "vscode-db-server",
                 runtime = Environment.Version.ToString(),
+                agentRead = _providers.Drivers.Where(d => _providers.Get(d).SupportsEnforcedReadOnly).ToArray(),
+                agentWrite = _providers.Drivers.Where(d => _providers.Get(d).SupportsSingleAgentStatement).ToArray(),
                 drivers = _providers.Drivers
             };
         }
@@ -69,7 +71,18 @@ public sealed class RpcDispatcher
             ? argsEl
             : EmptyObject;
 
-        return await DispatchCommandAsync(cmd, args, ct).ConfigureAwait(false);
+        if (cmd == "cancel_request")
+            return await DispatchCommandAsync(cmd, args, ct).ConfigureAwait(false);
+
+        var request = OptLong(args, "request");
+        using var pending = _sessions.RegisterRequest(request, ct);
+        try
+        {
+            if (cmd == "db_agent_execute") pending.CancelAfter(TimeSpan.FromSeconds(95));
+            if (cmd == "db_completion") pending.CancelAfter(TimeSpan.FromSeconds(25));
+            return await Task.Run(() => DispatchCommandAsync(cmd, args, pending.Token), pending.Token).ConfigureAwait(false);
+        }
+        finally { _sessions.UnregisterRequest(request, pending); }
     }
 
     private async Task<object?> DispatchCommandAsync(string cmd, JsonElement args, CancellationToken ct)
@@ -79,10 +92,13 @@ public sealed class RpcDispatcher
             case "db_sources":
                 return _profiles.GetSources();
 
-            case "db_save_sources":
+            case "db_change_source":
             {
-                var sources = Deserialize<List<DataSourceProfile>>(GetProp(args, "sources")) ?? [];
-                _profiles.SaveSources(sources);
+                var id = RequireString(args, "id");
+                var expected = Deserialize<DataSourceProfile>(GetProp(args, "expected"));
+                var next = Deserialize<DataSourceProfile>(GetProp(args, "source"));
+                _profiles.ChangeSource(id, expected, next);
+                _secrets.Clear(id);
                 return new { ok = true };
             }
 
@@ -92,23 +108,7 @@ public sealed class RpcDispatcher
             case "db_save_source_folders":
             {
                 var folders = Deserialize<List<SourceFolder>>(GetProp(args, "folders")) ?? [];
-                _profiles.SaveFolders(folders);
-                return new { ok = true };
-            }
-
-            case "db_set_password":
-            {
-                var id = RequireString(args, "id");
-                var password = OptString(args, "password");
-                _secrets.SetPassword(id, password);
-                return new { ok = true };
-            }
-
-            case "db_set_ssh_secret":
-            {
-                var id = RequireString(args, "id");
-                var secret = OptString(args, "secret");
-                _secrets.SetSshSecret(id, secret);
+                _profiles.SaveFolders(folders, Deserialize<List<SourceFolder>>(GetProp(args, "expected")) ?? []);
                 return new { ok = true };
             }
 
@@ -132,14 +132,15 @@ public sealed class RpcDispatcher
             case "db_trust_ssh_host":
             {
                 var id = RequireString(args, "id");
-                _tunnels.TrustPendingHost(id);
+                _tunnels.TrustPendingHost(id, RequireString(args, "host"), OptInt(args, "port") ?? 22, RequireString(args, "fingerprint"));
                 return new { ok = true };
             }
 
             case "db_connect":
             {
                 var id = RequireString(args, "id");
-                await _sessions.ConnectAsync(id, ct).ConfigureAwait(false);
+                var source = args.TryGetProperty("source", out var snapshot) ? Deserialize<DataSourceProfile>(snapshot) : null;
+                await _sessions.ConnectAsync(id, ct, source, OptString(args, "password"), OptString(args, "sshSecret")).ConfigureAwait(false);
                 return new { ok = true };
             }
 
@@ -157,57 +158,38 @@ public sealed class RpcDispatcher
             case "db_databases":
             {
                 var id = RequireString(args, "id");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetDatabasesAsync(session.Connection, session.Source, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetDatabasesAsync(session.Connection, session.Source, ct), ct).ConfigureAwait(false);
             }
 
             case "db_create_database":
-            {
-                var id = RequireString(args, "id");
-                var statement = RequireString(args, "statement");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await session.Provider.CreateDatabaseAsync(session.Connection, statement, ct).ConfigureAwait(false);
-                    return new { ok = true };
-                }
-                finally { session.Gate.Release(); }
-            }
-
             case "db_drop_database":
             {
                 var id = RequireString(args, "id");
                 var statement = RequireString(args, "statement");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try
+                return await _sessions.RunAutoCommitAsync(id, async session =>
                 {
-                    await session.Provider.DropDatabaseAsync(session.Connection, statement, ct).ConfigureAwait(false);
+                    if (cmd == "db_create_database")
+                        await session.Provider.CreateDatabaseAsync(session.Connection, statement, ct).ConfigureAwait(false);
+                    else
+                        await session.Provider.DropDatabaseAsync(session.Connection, statement, ct).ConfigureAwait(false);
                     return new { ok = true };
-                }
-                finally { session.Gate.Release(); }
+                }, ct).ConfigureAwait(false);
             }
 
             case "db_schemas":
             {
                 var id = RequireString(args, "id");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetSchemasAsync(session.Connection, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetSchemasAsync(session.Connection, ct), ct).ConfigureAwait(false);
             }
 
             case "db_tables":
             {
                 var id = RequireString(args, "id");
                 var schema = RequireString(args, "schema");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetTablesAsync(session.Connection, schema, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetTablesAsync(session.Connection, schema, ct), ct).ConfigureAwait(false);
             }
 
             case "db_table_details":
@@ -215,10 +197,8 @@ public sealed class RpcDispatcher
                 var id = RequireString(args, "id");
                 var schema = RequireString(args, "schema");
                 var table = RequireString(args, "table");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetTableDetailsAsync(session.Connection, schema, table, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetTableDetailsAsync(session.Connection, schema, table, ct), ct).ConfigureAwait(false);
             }
 
             case "db_table_grants":
@@ -226,20 +206,16 @@ public sealed class RpcDispatcher
                 var id = RequireString(args, "id");
                 var schema = RequireString(args, "schema");
                 var table = RequireString(args, "table");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetTableGrantsAsync(session.Connection, schema, table, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetTableGrantsAsync(session.Connection, schema, table, ct), ct).ConfigureAwait(false);
             }
 
             case "db_schema_objects":
             {
                 var id = RequireString(args, "id");
                 var schema = RequireString(args, "schema");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetSchemaObjectsAsync(session.Connection, schema, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetSchemaObjectsAsync(session.Connection, schema, ct), ct).ConfigureAwait(false);
             }
 
             case "db_ddl":
@@ -247,10 +223,8 @@ public sealed class RpcDispatcher
                 var id = RequireString(args, "id");
                 var schema = RequireString(args, "schema");
                 var table = RequireString(args, "table");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetTableDdlAsync(session.Connection, schema, table, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetTableDdlAsync(session.Connection, schema, table, ct), ct).ConfigureAwait(false);
             }
 
             case "db_object_ddl":
@@ -259,19 +233,15 @@ public sealed class RpcDispatcher
                 var schema = RequireString(args, "schema");
                 var kind = RequireString(args, "kind");
                 var name = RequireString(args, "name");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetObjectDdlAsync(session.Connection, schema, kind, name, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetObjectDdlAsync(session.Connection, schema, kind, name, ct), ct).ConfigureAwait(false);
             }
 
             case "db_completion":
             {
                 var id = RequireString(args, "id");
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try { return await session.Provider.GetCompletionModelAsync(session.Connection, session.Source, ct).ConfigureAwait(false); }
-                finally { session.Gate.Release(); }
+                return await _sessions.ReadCatalogAsync(id,
+                    session => session.Provider.GetCompletionModelAsync(session.Connection, session.Source, ct), ct).ConfigureAwait(false);
             }
 
             case "db_statements":
@@ -293,21 +263,19 @@ public sealed class RpcDispatcher
                 var schema = OptString(args, "schema");
                 var console = OptString(args, "console");
                 var consoleManual = OptBool(args, "consoleManual");
-                var requestId = OptLong(args, "request");
 
                 return await _sessions.ExecuteStatementsAsync(
-                    id, console, consoleManual, schema, statements, maxRows, cellLimit, requestId, ct).ConfigureAwait(false);
+                    id, console, consoleManual, schema, statements, maxRows, cellLimit, null, ct).ConfigureAwait(false);
             }
 
             case "db_agent_execute":
             {
                 var req = Deserialize<AgentExecuteRequest>(args)
                     ?? throw new StructuredError("INVALID_PARAMS", "Invalid agent execution request.");
-                return await _agent.ExecuteAsync(req, ct).ConfigureAwait(false);
+                if (_profiles.FindSource(req.Source.Id) != req.Source)
+                    throw new StructuredError("PROFILE_CHANGED", "Connection changed. Refresh Agent access.");
+                return await _agent.ExecuteAsync(req with { Request = null }, ct).ConfigureAwait(false);
             }
-
-            case "db_release_result":
-                return new { ok = true };
 
             case "db_release_console":
             {
@@ -375,20 +343,9 @@ public sealed class RpcDispatcher
                 var statement = RequireString(args, "statement");
                 var schema = OptString(args, "schema");
                 var console = OptString(args, "console");
-                var requestId = OptLong(args, "request");
 
-                var session = await _sessions.GetSessionAsync(id, console, ct).ConfigureAwait(false);
-                using var cts = _sessions.RegisterRequest(requestId, ct);
-                try
-                {
-                    await session.Gate.WaitAsync(cts.Token).ConfigureAwait(false);
-                    try
-                    {
-                        return await session.Provider.ExplainAsync(session.Connection, session.ActiveTransaction, statement, schema, cts.Token).ConfigureAwait(false);
-                    }
-                    finally { session.Gate.Release(); }
-                }
-                finally { _sessions.UnregisterRequest(requestId, cts); }
+                return await _sessions.RunSqlAsync(id, console, OptBool(args, "consoleManual"), schema,
+                    session => session.Provider.ExplainAsync(session.Connection, session.ActiveTransaction, statement, null, ct), ct).ConfigureAwait(false);
             }
 
             case "db_table_page":
@@ -399,25 +356,19 @@ public sealed class RpcDispatcher
                 var offset = OptInt(args, "offset") ?? 0;
                 var limit = OptInt(args, "limit") ?? 50;
                 var filter = OptString(args, "filter");
-                var requestId = OptLong(args, "request");
                 var sort = args.TryGetProperty("sort", out var sortEl) && sortEl.ValueKind == JsonValueKind.Array
                     ? Deserialize<List<SortSpec>>(sortEl) ?? []
                     : [];
 
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                using var cts = _sessions.RegisterRequest(requestId, ct);
-                try
+                return await _sessions.ReadCatalogAsync(id, session =>
                 {
-                    await session.Gate.WaitAsync(cts.Token).ConfigureAwait(false);
-                    try
-                    {
-                        return await session.Provider.GetTablePageAsync(session.Connection, schema, table, offset, limit, sort, filter, cts.Token).ConfigureAwait(false);
-                    }
-                    finally { session.Gate.Release(); }
-                }
-                finally { _sessions.UnregisterRequest(requestId, cts); }
+                    // Filter expressions contain user SQL. Apply the same policy as the editor.
+                    if (!string.IsNullOrWhiteSpace(filter)) session.CheckGuiSql();
+                    return session.Provider.GetTablePageAsync(session.Connection, schema, table, offset, limit, sort, filter, ct);
+                }, ct).ConfigureAwait(false);
             }
 
+            case "db_apply_result_edits":
             case "db_apply_edits":
             {
                 var id = RequireString(args, "id");
@@ -425,17 +376,11 @@ public sealed class RpcDispatcher
                 var table = RequireString(args, "table");
                 var edits = Deserialize<List<TableEdit>>(GetProp(args, "edits")) ?? [];
 
-                var session = await _sessions.GetSessionAsync(id, null, ct).ConfigureAwait(false);
-                if (session.Source.ReadOnly)
-                {
-                    throw new StructuredError("READ_ONLY_PROFILE", "Connection is read-only. Table edits are not allowed.");
-                }
-                await session.Gate.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    return await session.Provider.ApplyTableEditsAsync(session.Connection, session.ActiveTransaction, schema, table, edits, ct).ConfigureAwait(false);
-                }
-                finally { session.Gate.Release(); }
+                var resultKey = cmd == "db_apply_result_edits"
+                    ? Deserialize<List<string>>(GetProp(args, "resultKey")) ?? throw new StructuredError("INVALID_EDIT", "Missing result key.")
+                    : null;
+                return await _sessions.RunAutoCommitAsync(id,
+                    session => session.Provider.ApplyTableEditsAsync(session.Connection, null, schema, table, edits, ct, resultKey), ct).ConfigureAwait(false);
             }
 
             case "cancel_request":
