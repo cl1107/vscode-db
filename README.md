@@ -133,6 +133,8 @@ npm run package          # 打包 .vsix
 
 `npm run package` 默认构建本机架构。使用 `npm run package -- win-x64` 或 `npm run package -- win-arm64` 指定 Windows 目标，生成的 VSIX 位于 `artifacts/`。
 
+[Sidecar 性能基准](docs/benchmarks/README.md) 记录了 MySQL、SQLite 和 Oracle 的实测耗时及复测方法。
+
 运行集成测试和 VS Code 宿主测试时，请先将 `sqlite3` 命令行工具加入 `PATH`。Windows 下执行完 `npm run build:server` 后，可在 PowerShell 7 中运行以下命令（ARM64 将 `windows-x86_64` 换成 `windows-aarch64`）。
 
 ```powershell
