@@ -4,6 +4,7 @@ import {mkdtemp,open,rename,rm} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
 import {type Driver,type Outcome,type Grid,record} from './sidecar';
+import {withDelayedProgress} from './progress';
 import {cellDetail,csvRow,gridToJson,gridToMarkdown,sliceGrid,snapshotWeight} from './result-model';
 import {formatGridCopy,inferTableFromSql,isCopyFormat} from './grid-copy';
 import {resultEditCells,resultEditTarget,resultSelect,resultRowEdits,resultDeleteKeys,resultValueType,type ResultEditContext,type ResultEditTarget} from './result-edit';
@@ -25,6 +26,7 @@ const explain=(error:unknown)=>error instanceof Error?error.message:String(error
 
 export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProvider {
   readonly #views=new Map<string,View>();
+  readonly #metadataCache=new Map<string,{at:number;value:Awaited<ReturnType<typeof resultEditTarget>>}>();
   readonly #registration:vscode.Disposable;
   #panel?:vscode.WebviewView;
   #active?:View;
@@ -272,8 +274,21 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
         if(!select)return;
         const identity={kind:'metadata',runId:run.id,statement:view.statement};
         try{
-          await this.#checkConnection(run.refresh);
-          const metadata=await resultEditTarget(run.refresh,select,result.grid);
+          const ctx=run.refresh;
+          if(ctx.db.revision!==ctx.revision)throw new Error('The database connection changed. Rerun the SELECT before editing.');
+          const cacheKey=JSON.stringify([ctx.db.revision,ctx.db.catalogRevision,ctx.source.id,ctx.schema??null,select,result.grid.columns]);
+          const cached=this.#metadataCache.get(cacheKey);
+          let metadata:Awaited<ReturnType<typeof resultEditTarget>>;
+          if(cached&&Date.now()-cached.at<30_000){
+            metadata=cached.value;
+          }else{
+            metadata=await resultEditTarget(ctx,select,result.grid);
+            if(this.#metadataCache.size>=64){
+              const oldest=this.#metadataCache.keys().next().value;
+              if(oldest!==undefined)this.#metadataCache.delete(oldest);
+            }
+            this.#metadataCache.set(cacheKey,{at:Date.now(),value:metadata});
+          }
           if(run.outcomes[identity.statement]!==result)return;
           run.metadata=metadata;
           await this.#post(view,{...identity,keys:metadata.columns.map(column=>column.primaryKey),updatesOnly:metadata.columns.some(c=>c.resultKey==='original')});
@@ -537,13 +552,20 @@ export class ResultWorkbench implements vscode.Disposable,vscode.WebviewViewProv
     const tempDir=await mkdtemp(join(dirname(destination.fsPath),'.vscode-db-result-'));
     const temp=join(tempDir,'query.csv');
     try{
-      const written=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'Exporting SQL results',cancellable:true},async(_progress,token)=>{
+      const written=await withDelayedProgress({title:'Exporting SQL results',cancellable:true,delayMs:300},async(_progress,token)=>{
         const file=await open(temp,'wx',0o600);
         try{
-          await file.writeFile(csvRow(grid.columns.map(x=>x.name)),'utf8');
+          let chunk=csvRow(grid.columns.map(x=>x.name));
           for(let row=start;row<end;row++){
             if(token.isCancellationRequested||view.closed)return false;
-            await file.writeFile(csvRow(grid.rows[row]),'utf8');
+            chunk+=csvRow(grid.rows[row]);
+            if(chunk.length>=65536){
+              await file.writeFile(chunk,'utf8');
+              chunk='';
+            }
+          }
+          if(chunk.length&&!token.isCancellationRequested&&!view.closed){
+            await file.writeFile(chunk,'utf8');
           }
           return !token.isCancellationRequested&&!view.closed;
         }finally{await file.close();}

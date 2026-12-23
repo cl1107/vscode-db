@@ -30,6 +30,7 @@ function DiagramApp({initial}:{initial:DiagramData}) {
   const svgRef=useRef<SVGSVGElement|null>(null);
 
   useEffect(()=>{
+    requestAnimationFrame(()=>requestAnimationFrame(()=>vscode.postMessage({kind:'rendered'})));
     const onMessage=(event:MessageEvent)=>{
       const msg=event.data;
       if(msg&&msg.kind==='updateData'&&msg.data){
@@ -240,5 +241,13 @@ function DiagramApp({initial}:{initial:DiagramData}) {
   </div>;
 }
 
-const root=document.getElementById('root'),initial=document.getElementById('initial');
-if(root&&initial?.textContent)createRoot(root).render(<DiagramApp initial={JSON.parse(initial.textContent)}/>);
+const root=document.getElementById('root');
+if(root){
+  const start=(event:MessageEvent)=>{
+    if(event.data?.kind!=='initial')return;
+    window.removeEventListener('message',start);
+    createRoot(root).render(<DiagramApp initial={event.data.data}/>);
+  };
+  window.addEventListener('message',start);
+  vscode.postMessage({kind:'ready'});
+}

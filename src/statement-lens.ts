@@ -96,7 +96,7 @@ export class StatementCodeLenses implements vscode.Disposable {
         if(!current())return;
         if(cache.lenses.length){cache.lenses=[];this.options.changed();}
       });
-    },this.options.debounceMs??300);
+    },this.options.debounceMs??120);
     this.#jobs.set(document,timer);
     return cache.lenses;
   }

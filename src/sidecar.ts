@@ -59,7 +59,7 @@ export type Outcome = {kind:'rows'; sql:string; grid:Grid} | {kind:'affected'; s
 export type PlanNode = {parent:number|null; operation:string; params:string; properties:{name:string;value:string}[]};
 export type Grant = {grantee:string; grantor:string|null; privilege:string; grantable:boolean};
 export type SourceFolder = {id:string; name:string; order:number; sources:string[]};
-export type DetailColumn = {generated?:boolean; name:string; dataType:string; nullable:boolean; default:string|null; primaryKey:boolean; comment:string|null};
+export type DetailColumn = {generated?:boolean; autoIncrement?:boolean; mutationKey?:boolean; name:string; dataType:string; nullable:boolean; default:string|null; primaryKey:boolean; comment:string|null};
 export type DetailIndex = {name:string; unique:boolean; incomplete?:boolean; columns:string[]; key:'primary'|'unique'|null};
 export type ForeignKey = {schema:string; table:string; columns:string[]; refSchema:string; refTable:string; refColumns:string[]};
 export type TableDetails = {engine?:string; comment:string|null; columns:DetailColumn[]; indexes:DetailIndex[]; foreignKeys:ForeignKey[]};
@@ -105,9 +105,29 @@ function outcome(x:unknown):Outcome {
   const raw=field(x,'result');
   const affected=field(raw,'affected');
   if(typeof affected==='number')return {kind:'affected',sql,count:num(affected),elapsedMs:num(field(raw,'elapsedMs'))};
-  const columns=list(field(raw,'columns'),column);
-  const rows=list(field(raw,'rows'), row => list(row, cell => cell === null ? null : str(cell)));
-  if (rows.some(row=>row.length!==columns.length)) throw new Error('Unexpected database server response: row width mismatch.');
+  const rawCols=field(raw,'columns');
+  if(!Array.isArray(rawCols))throw new Error('Unexpected database server response: expected a list.');
+  const colCount=rawCols.length;
+  const columns:Column[]=new Array(colCount);
+  for(let i=0;i<colCount;i++)columns[i]=column(rawCols[i]);
+  const rawRows=field(raw,'rows');
+  if(!Array.isArray(rawRows))throw new Error('Unexpected database server response: expected a list.');
+  const rowCount=rawRows.length;
+  const rows:(string|null)[][]=new Array(rowCount);
+  for(let r=0;r<rowCount;r++){
+    const rawRow=rawRows[r];
+    if(!Array.isArray(rawRow)||rawRow.length!==colCount){
+      throw new Error(Array.isArray(rawRow)?'Unexpected database server response: row width mismatch.':'Unexpected database server response: expected a list.');
+    }
+    const row:(string|null)[]=new Array(colCount);
+    for(let c=0;c<colCount;c++){
+      const cell=rawRow[c];
+      if(cell===null)row[c]=null;
+      else if(typeof cell==='string')row[c]=cell;
+      else throw new Error('Unexpected database server response: expected text.');
+    }
+    rows[r]=row;
+  }
   const cuts=field(raw,'truncated');
   const cutCells=Array.isArray(cuts)?list(cuts,x=>({row:num(field(x,'row')),column:num(field(x,'column')),length:num(field(x,'length'))})):[];
   return {kind:'rows',sql,grid:{columns,rows,hasMore:flag(field(raw,'hasMore')),elapsedMs:num(field(raw,'elapsedMs')),truncated:cutCells.length,cutCells}};
@@ -152,7 +172,9 @@ export function decodeTableDetails(raw:unknown):TableDetails {
     ...(typeof field(raw,'engine')==='string'?{engine:str(field(raw,'engine'))}:{}),
     comment:opt(field(raw,'comment')),
     columns:list(field(raw,'columns'),x=>({name:str(field(x,'name')),dataType:str(field(x,'dataType')),nullable:flag(field(x,'nullable')),
-      ...(field(x,'generated')===true?{generated:true}:{}),default:opt(field(x,'default')),primaryKey:flag(field(x,'primaryKey')),comment:opt(field(x,'comment'))})),
+      ...(field(x,'generated')===true?{generated:true}:{}),
+      ...(field(x,'autoIncrement')===true?{autoIncrement:true}:{}),
+      ...(field(x,'mutationKey')===true?{mutationKey:true}:{}),default:opt(field(x,'default')),primaryKey:flag(field(x,'primaryKey')),comment:opt(field(x,'comment'))})),
     indexes:list(field(raw,'indexes'),x=>{
       const key=field(x,'key');
       return {name:str(field(x,'name')),unique:flag(field(x,'unique')),...(field(x,'incomplete')===true?{incomplete:true}:{}),columns:list(field(x,'columns'),str),key:key==='primary'||key==='unique'?key:null};
@@ -179,7 +201,7 @@ function planNode(x:unknown):PlanNode {
 export type SidecarOptions = {binary:string|(()=>Promise<string>); storage:string; workspaceStorage?:string; tnsAdmin?:string};
 type Args = Record<string,unknown>;
 type Command = AgentCommand|'db_sources'|'db_change_source'|'db_connect'|'db_disconnect'|'db_test'|
-  'db_schemas'|'db_tables'|'db_statements'|'db_execute'|'db_release_console'|'db_connected'|'db_completion'|
+  'db_schemas'|'db_tables'|'db_diagram'|'db_statements'|'db_execute'|'db_release_console'|'db_connected'|'db_completion'|
   'db_set_manual_commit'|'db_finish_transaction'|'db_set_console_manual_commit'|'db_finish_console_transaction'|'db_history'|
   'db_remove_history'|'db_explain'|'db_databases'|'db_create_database'|'db_drop_database'|'db_table_grants'|
   'db_source_folders'|'db_save_source_folders'|'db_test_tunnel'|'db_trust_ssh_host'|TableRpcCommand|ObjectRpcCommand;
@@ -378,6 +400,21 @@ export class Sidecar {
     await this.start();
     return decodeTableDetails(await this.#invoke('db_table_details',{id,schema,table}));
   }
+  async diagramDetails(id:string,schema:string,tables:string[]) {
+    await this.start();
+    let raw:unknown;
+    try{raw=await this.#invoke('db_diagram',{id,schema,tables});}
+    catch(error){
+      // Older configured servers use the same protocol but lack the batch command.
+      if(!record(error)||error.code!==-32601)throw error;
+      const rows:TableDetails[]=[];
+      for(const name of tables)rows.push(await this.tableDetails(id,schema,name));
+      return rows;
+    }
+    const details=list(raw,decodeTableDetails);
+    if(details.length!==tables.length)throw new Error('Incomplete diagram metadata.');
+    return details;
+  }
   async tableGrants(id:string,schema:string,table:string):Promise<Grant[]> {
     await this.start();
     return list(await this.#invoke('db_table_grants',{id,schema,table}),x=>({
@@ -453,8 +490,8 @@ export class Sidecar {
   }
   async completionData(args:Args) {
     const id=str(args.id);
-    if(!this.running||!list(await this.#send('invoke',{cmd:'db_connected',args:{}},3000,false),str).includes(id))return null;
-    return this.#invoke('db_completion',{id});
+    if(!this.running)return null;
+    return this.#invoke('db_completion',{id,onlyIfConnected:true});
   }
   async setManual(id:string,manual:boolean,console?:string) {
     await this.start();
@@ -471,30 +508,49 @@ export class Sidecar {
     this.invalidateCatalog();
     if(this.running)await this.#invoke('db_disconnect',{id,wholeSource:true});
   }
-  async query(input:{id:string;text:string;from:number;to:number;maxRows:number;maxStatements?:number;schema?:string;console?:string;manual?:boolean;capture?:{rows:number;cellUnits:number}},signal?:AbortSignal) {
+  async query(input:{id:string;text:string;from:number;to:number;maxRows:number;maxStatements?:number;schema?:string;console?:string;manual?:boolean;capture?:{rows:number;cellUnits:number};statements?:Statement[]},signal?:AbortSignal) {
     await this.start();
-    const {id,text,from,to,maxRows,maxStatements,console,schema,manual,capture}=input;
+    const {id,text,from,to,maxRows,maxStatements,console,schema,manual,capture,statements:preparsed}=input;
     if (text.length>2_000_000) throw new Error('This SQL editor is too large (maximum 2 million characters).');
-    const statements=list(await this.#invoke('db_statements',{id,text,from,to}),statement);
     const limit=Math.min(5000,Math.max(1,Math.floor(maxStatements??500)));
-    if (statements.length>limit) throw new Error(`Selected ${statements.length} statements (limit is ${limit}). Increase vscode-db.maxStatements or run in smaller batches.`);
-    if (!statements.length || signal?.aborted) return [];
+    if (preparsed) {
+      if (preparsed.length>limit) throw new Error(`Selected ${preparsed.length} statements (limit is ${limit}). Increase vscode-db.maxStatements or run in smaller batches.`);
+      if (!preparsed.length || signal?.aborted) return [];
+    } else if (signal?.aborted) {
+      return [];
+    }
     const request=this.nextRequestId();
     const cancel=()=>{void this.#invoke('cancel_request',{id:request}).catch(()=>{});};
     signal?.addEventListener('abort',cancel,{once:true});
+    let outcomes:Outcome[]=[];
     try {
-      const rows=capture?Math.max(1,Math.min(5000,Math.max(1,Math.floor(capture.rows)||1000),Math.floor(5000/statements.length))):
-        Math.max(1,Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/statements.length)));
       const cellLimit=capture?Math.min(262144,Math.max(512,Math.floor(capture.cellUnits)||32768)):512;
-      const timeout=Math.min(600_000,Math.max(120_000,statements.length*10_000));
-      const data=await this.#invoke('db_execute',{
-        request,id,statements,maxRows:rows,schema:schema??null,cellLimit,
-        ...(console?{console,consoleManual:manual??null}:{})
-      },timeout);
-      return list(data,outcome);
+      if (preparsed) {
+        const rows=capture?Math.max(1,Math.min(5000,Math.max(1,Math.floor(capture.rows)||1000),Math.floor(5000/preparsed.length))):
+          Math.max(1,Math.min(500,Math.max(1,Math.floor(maxRows)||200),Math.floor(1000/preparsed.length)));
+        const timeout=Math.min(600_000,Math.max(120_000,preparsed.length*10_000));
+        const data=await this.#invoke('db_execute',{
+          request,id,statements:preparsed,maxRows:rows,schema:schema??null,cellLimit,
+          ...(console?{console,consoleManual:manual??null}:{})
+        },timeout);
+        outcomes=list(data,outcome);
+      } else {
+        const captureRows=capture?Math.max(1,Math.min(5000,Math.floor(capture.rows)||1000)):undefined;
+        const rows=captureRows??Math.max(1,Math.min(500,Math.floor(maxRows)||200));
+        const timeout=Math.min(600_000,Math.max(120_000,limit*100));
+        const data=await this.#invoke('db_execute',{
+          request,id,text,from,to,maxStatements:limit,maxRows:rows,
+          ...(captureRows!==undefined?{captureRows}:{}),perBatchBudget:true,
+          schema:schema??null,cellLimit,
+          ...(console?{console,consoleManual:manual??null}:{})
+        },timeout);
+        outcomes=list(data,outcome);
+      }
+      return outcomes;
     } finally {
       signal?.removeEventListener('abort',cancel);
-      if(statements.some(s=>/\b(create|alter|drop|rename|attach|detach)\b/i.test(s.text)))this.invalidateCatalog();
+      const checked=preparsed?preparsed.map(s=>s.text):outcomes.map(o=>o.sql);
+      if(checked.some(sql=>/\b(create|alter|drop|rename|attach|detach)\b/i.test(sql)))this.invalidateCatalog();
     }
   }
   supportsAgentSql(source:Source,write:boolean) {return this.running&&(write?this.#writeDrivers:this.#readDrivers).has(source.driver)&&supportsAgentSql(source,write);}

@@ -111,8 +111,7 @@ export function registerSqlCompletion(
         if(!token.isCancellationRequested&&!entry.pending&&Date.now()-entry.at>(model?90_000:8_000)){
           const target=entry;
           target.at=Date.now();
-          target.model=undefined;
-          model=undefined;
+          // Stale-while-revalidate: keep serving the previous model while refreshing in background.
           target.pending=bound.engine.completionData({id:bound.source.id}).then(parse,()=>undefined)
             .then(value=>{
               if(value){

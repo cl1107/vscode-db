@@ -2,7 +2,7 @@
   "name": "vscode-db",
   "displayName": "VS Code DB",
   "description": "Query databases in VS Code using the native .NET 11 vscode-db-server engine",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "publisher": "cl1107",
   "private": true,
   "engines": {
@@ -917,6 +917,18 @@
           "default": true,
           "description": "Show fixed Run / Explain actions on statement start lines in bound SQL editors. Text selection never changes these actions."
         },
+        "vscode-db.oracleWarmupTableDdl": {
+          "type": "boolean",
+          "default": true,
+          "description": "When expanding an Oracle schema, read one visible table definition in the background once per connection to speed up Show Table DDL. The definition is discarded."
+        },
+        "vscode-db.progressNotificationDelayMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 400,
+          "description": "Delay in milliseconds before showing a bottom-right progress notification for queries and database operations. Faster operations complete silently."
+        },
         "vscode-db.agent.enabled": {
           "type": "boolean",
           "default": false,
@@ -949,6 +961,7 @@
     "test": "npm run build && node --test test/*.test.cjs",
     "test:server": "node scripts/server.mjs test",
     "test:host": "npm run build && node test/host-runner.cjs",
+    "bench:catalog": "npm run build && node scripts/bench-catalog.cjs",
     "bench:server": "npm run build && node scripts/bench-server.mjs",
     "package": "node scripts/server.mjs package"
   },

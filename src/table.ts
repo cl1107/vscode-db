@@ -4,6 +4,7 @@ import {open,rename,rm,mkdtemp} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {homedir} from 'node:os';
 import {decodeTableDetails,type ForeignKey,type Sidecar,type Source} from './sidecar';
+import {withDelayedProgress} from './progress';
 import {rowEdits,dataFilter,decodePage,pageCsv,pageCsvBytes,formatSelection,isFilterOperator,referencedRows,safeKeyType,type Coord,type CellChange,type Predicate,type TableData,type TableColumn} from './table-model';
 import {formatGridCopy,isCopyFormat,type CopyFormat} from './grid-copy';
 
@@ -13,11 +14,14 @@ type Sort={column:string;descending:boolean};
 function rec(x:unknown):x is Record<string,unknown>{return Boolean(x&&typeof x==='object'&&!Array.isArray(x));}
 const report=(e:unknown)=>e instanceof Error?e.message:String(e);
 export async function showTableDdl({db,source,schema,table}:TableOptions, pin=false) {
+  const started=performance.now();
   const ddl=await db.tableCommand('db_ddl',{id:source.id,schema,table});
+  const fetchMs=performance.now()-started;
   if(typeof ddl!=='string'||!ddl.trim())throw new Error('DDL is unavailable for this object.');
   const document=await vscode.workspace.openTextDocument({language:'sql',content:ddl});
   if(pin)await vscode.window.showTextDocument(document,{preview:false});
   else await vscode.window.showTextDocument(document);
+  return {fetchMs,editorMs:performance.now()-started-fetchMs};
 }
 export async function openTable(options:TableOptions){
   const {context,db,source,schema,table}=options;
@@ -48,15 +52,8 @@ export async function openTable(options:TableOptions){
       const columns=page?.columns??options.related?.columns??[];
       const order=sortOrder(columns);
       const pageFilter=dataFilter(filter,columns,source.driver);
-      let raw=await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:order,filter:pageFilter});
-      let data=decodePage(raw);
-      if(generation!==seq||disposed)return;
-      // Discover PK order on first load before showing a pageable snapshot.
-      if(!page&&!order.length&&data.columns.some(c=>c.primaryKey)){
-        const keys=data.columns.filter(c=>c.primaryKey).map(c=>({column:c.name,descending:false}));
-        raw=await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:keys,filter:pageFilter});
-        data=decodePage(raw);
-      }
+      const raw=await db.tableCommand('db_table_page',{...target,request:id,offset,limit,sort:order,filter:pageFilter,defaultPrimaryKeySort:!page&&!order.length});
+      const data=decodePage(raw);
       if(generation!==seq||disposed)return;
       if(!rec(raw))throw new Error('Invalid table response.');
       foreignKeys=decodeTableDetails(raw.details).foreignKeys;
@@ -82,7 +79,7 @@ export async function openTable(options:TableOptions){
     const temp=join(dir,'data.csv');
     try{
       let count=0;
-      const completed=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Exporting ${schema}.${table}`,cancellable:true},async(progress,token)=>{
+      const completed=await withDelayedProgress({title:`Exporting ${schema}.${table}`,cancellable:true,delayMs:300},async(progress,token)=>{
         const handle=await open(temp,'wx',0o600);
         let id:number|undefined;
         const cancel=token.onCancellationRequested(()=>{

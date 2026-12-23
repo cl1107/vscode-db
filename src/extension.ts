@@ -1,9 +1,8 @@
 import * as vscode from 'vscode';
 import {randomUUID} from 'node:crypto';
-import {basename,join} from 'node:path';
-import {tmpdir} from 'node:os';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {basename} from 'node:path';
 import {Sidecar,VERSION,driverLabels,sshNeedsSecret,type Color,type Outcome,type Source,type SourceFolder} from './sidecar';
+import {DEFAULT_PROGRESS_DELAY_MS,withDelayedProgress} from './progress';
 import {
   SidecarInstallError,SidecarProvisioner,downloadSidecar,findExistingSidecar,resolvePlatformTarget,storageBinaryPath,
   type DownloadProgress,type SupportedPlatformTarget
@@ -55,6 +54,7 @@ const colorTheme:Record<Color,string>={
   violet:'charts.purple'
 };
 const settings=()=>vscode.workspace.getConfiguration('vscode-db');
+const progressDelay=()=>Math.max(0,Math.min(10_000,Math.floor(settings().get<number>('progressNotificationDelayMs',DEFAULT_PROGRESS_DELAY_MS))));
 const errorText=(x:unknown)=>x instanceof Error?x.message:String(x);
 const txKey=(source:Source,binding:SqlBinding)=>source.driver==='postgres'&&binding.console?
   JSON.stringify([source.id,binding.console]):source.id;
@@ -74,13 +74,16 @@ export function activate(context:vscode.ExtensionContext) {
   context.subscriptions.push(sql,workbench);
   const manual=new Map<string,Manual>();
   const known=new Map<string,Source>();
+  const connectedSessions=new Map<string,{revision:number;signature:string;ddlWarmupStarted?:boolean}>();
   const consolesView=new ConsolesTreeProvider(sql,()=>known);
   context.subscriptions.push(consolesView,vscode.window.registerTreeDataProvider('vscode-db.consoles',consolesView));
   let cachedFolders:SourceFolder[]=[];
+  let lastSourcesSnapshot='';
   let tableFilter='';
   let sourcesSynced=false;
   let hydrateAttempted=false;
   let hydratePromise:Promise<void>|undefined;
+  let warmupTimer:ReturnType<typeof setTimeout>|undefined;
   const schemaCache=new SchemaCache();
   const bar=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left,41);
   bar.command='vscode-db.bindConnection';
@@ -120,7 +123,7 @@ export function activate(context:vscode.ExtensionContext) {
     refresh,log,bar,schemaBar,codeLens,statementLenses,
     vscode.languages.registerCodeLensProvider({language:'sql'},codeLens),
     sql.onDidChange(()=>{updateBar();codeLens.refresh();}),
-    {dispose:()=>{activeQuery?.abort();sidecar?.dispose();}}
+    {dispose:()=>{if(warmupTimer)clearTimeout(warmupTimer);activeQuery?.abort();sidecar?.dispose();}}
   );
   const provisioner=new SidecarProvisioner();
   let lastInstallAlertAt=0;
@@ -278,23 +281,18 @@ export function activate(context:vscode.ExtensionContext) {
     }
   };
   const runProbe=async <T>(fn:(probe:Sidecar)=>Promise<T>,secrets:(string|undefined)[]):Promise<T>=>{
-    const temp=await mkdtemp(join(tmpdir(),'vscode-db-connection-'));
-    let probe:Sidecar|undefined;
-    try{
-      probe=newSidecar(temp);
-      try{return await fn(probe);}catch(error){
-        let detail=errorText(error);
-        for(const s of secrets)if(s)detail=detail.split(s).join('••••••');
-        throw new Error(detail);
-      }
-    }finally{
-      await probe?.stop();
-      await rm(temp,{recursive:true,force:true});
+    const probe=engine();
+    try{return await fn(probe);}catch(error){
+      let detail=errorText(error);
+      for(const s of secrets)if(s)detail=detail.split(s).join('••••••');
+      throw new Error(detail);
     }
   };
   const testCandidate=async(source:Source,pass?:string,ssh?:string)=>{
-    const secret=pass===undefined?await password(source):pass;
-    const sshSec=ssh===undefined?await sshSecret(source):ssh;
+    const [secret,sshSec]=await Promise.all([
+      pass===undefined?password(source):Promise.resolve(pass),
+      ssh===undefined?sshSecret(source):Promise.resolve(ssh)
+    ]);
     return runProbe(probe=>withSshTrust(probe,source,()=>probe.test(source,secret,sshSec)),[secret,sshSec]);
   };
   const testTunnelCandidate=async(source:Source,ssh?:string)=>{
@@ -304,16 +302,21 @@ export function activate(context:vscode.ExtensionContext) {
 
   const syncSources=async ()=>{
     const db=engine();
-    const sources=await db.sources();
+    const [sources,folders]=await Promise.all([db.sources(),db.sourceFolders().catch(()=>[] as SourceFolder[])]);
     const values=sources.filter(source=>workspace.visible(source.id));
     known.clear();
     for(const src of values)known.set(src.id,src);
+    const wasSynced=sourcesSynced;
     sourcesSynced=true;
     hydrateAttempted=true;
-    cachedFolders=await db.sourceFolders().catch(()=>[]);
-    consolesView.refresh();
-    updateBar();
-    codeLens.refresh();
+    cachedFolders=folders;
+    const snapshot=JSON.stringify([values,folders]);
+    if(!wasSynced||snapshot!==lastSourcesSnapshot){
+      lastSourcesSnapshot=snapshot;
+      consolesView.refresh();
+      updateBar();
+      codeLens.refresh();
+    }
     return values;
   };
   const hydrateKnownSources=()=>{
@@ -339,11 +342,16 @@ export function activate(context:vscode.ExtensionContext) {
   const requireVisible=(id:string)=>{
     if(!workspace.visible(id))throw new Error('Choose a connection in the current scope.');
   };
-  const connect=async (source:Source,db=engine())=>{
+  const connect=async (source:Source,db=engine(),force=false)=>{
     requireVisible(source.id);
-    const pass=await password(source);
-    const ssh=await sshSecret(source);
+    const signature=JSON.stringify(source);
+    const cached=connectedSessions.get(source.id);
+    if(!force&&db.running&&cached&&cached.revision===db.revision&&cached.signature===signature){
+      return;
+    }
+    const [pass,ssh]=await Promise.all([password(source),sshSecret(source)]);
     await withSshTrust(db,source,()=>db.connect(source,pass,ssh));
+    connectedSessions.set(source.id,{revision:db.revision,signature});
   };
   const report=(error:unknown)=>{
     if(error instanceof SidecarInstallError){
@@ -437,6 +445,17 @@ export function activate(context:vscode.ExtensionContext) {
           case 'schema':{
             const allTables=await db.tables(node.source.id,node.schema);
             const visibleTables=tableFilter?allTables.filter(x=>matchesNameSearch(x.name,tableFilter)):allTables;
+            // Oracle initializes DBMS_METADATA per session. Keep this off the tree's
+            // critical path and discard the definition so later DDL is always fresh.
+            const session=connectedSessions.get(node.source.id);
+            if(node.source.driver==='oracle'&&session?.revision===db.revision&&!session.ddlWarmupStarted&&
+                settings().get<boolean>('oracleWarmupTableDdl',true)){
+              const first=visibleTables.find(t=>t.kind==='table');
+              if(first){
+                session.ddlWarmupStarted=true;
+                void db.tableCommand('db_ddl',{id:node.source.id,schema:node.schema,table:first.name}).catch(()=>{});
+              }
+            }
             return [
               ...(!tableFilter&&node.source.driver!=='sqlite'?[{kind:'schemaObjects',source:node.source,schema:node.schema} as const]:[]),
               ...visibleTables.map(x=>({kind:'table' as const,source:node.source,schema:node.schema,table:x.name,tableKind:x.kind}))
@@ -548,7 +567,8 @@ export function activate(context:vscode.ExtensionContext) {
   const pickTarget=async (document:vscode.TextDocument,force=false,node?:Node|ConsoleNode):Promise<SqlTarget|undefined>=>{
     const old=sql.get(document);
     if(old&&!force){
-      const source=(await syncSources()).find(x=>x.id===old.sourceId);
+      const cached=sourcesSynced?known.get(old.sourceId):undefined;
+      const source=cached??(await syncSources()).find(x=>x.id===old.sourceId);
       if(source)return {source,binding:old};
     }
     const source=await pickSource(node,old?'Rebind SQL File · Choose Connection':undefined);
@@ -707,6 +727,7 @@ export function activate(context:vscode.ExtensionContext) {
         updateDescription();
       }
       schemaCache.invalidate(candidate.id);
+      connectedSessions.delete(candidate.id);
       await syncSources();
       selectedId=candidate.id;
       log.info(candidate.name,`Saved ${labels[candidate.driver]} connection.`);
@@ -742,6 +763,7 @@ export function activate(context:vscode.ExtensionContext) {
     await workspace.unlink([source.id]);
     await sql.forgetSources([source.id]);
     schemaCache.invalidate(source.id);
+    connectedSessions.delete(source.id);
     known.delete(source.id);
     if(selectedId===source.id)selectedId=undefined;
     log.info(source.name,'Connection removed.');
@@ -749,7 +771,7 @@ export function activate(context:vscode.ExtensionContext) {
   });
   register('testConnection',async node=>{
     const source=await pickSource(node);if(!source)return;
-    const version=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Testing ${source.name}`},()=>testCandidate(source));
+    const version=await withDelayedProgress({title:`Testing ${source.name}`,delayMs:progressDelay()},()=>testCandidate(source));
     log.info(source.name,`Connection test succeeded (${version}).`);
     void vscode.window.showInformationMessage(`VS Code DB: ${source.name} connected (${version}).`);
     return true;
@@ -864,6 +886,7 @@ export function activate(context:vscode.ExtensionContext) {
     if(activeQuery||manual.size)throw new Error('The server is busy. Finish active work first.');
     await sidecar?.stop();
     sidecar=undefined;
+    connectedSessions.clear();
     schemaCache.invalidate();
     hydrateAttempted=false;
     const installed=await ensureSidecarBinary({forceDownload:true,interactive:true});
@@ -903,9 +926,9 @@ export function activate(context:vscode.ExtensionContext) {
     const scopedSchema=node?.kind==='schema'?node.schema:undefined;
     const db=engine();
     type TablePickItem=vscode.QuickPickItem&{schema:string;table:string;tableKind:string};
-    const items=await vscode.window.withProgress({
-      location:vscode.ProgressLocation.Notification,
-      title:`Loading tables from ${source.name}${scopedSchema?'.'+scopedSchema:''}`
+    const items=await withDelayedProgress({
+      title:`Loading tables from ${source.name}${scopedSchema?'.'+scopedSchema:''}`,
+      delayMs:progressDelay()
     },async()=>{
       await connect(source,db);
       const schemas=scopedSchema?[scopedSchema]:await db.schemas(source.id);
@@ -964,7 +987,7 @@ export function activate(context:vscode.ExtensionContext) {
       const answer=await vscode.window.showWarningMessage('Stopping the sidecar closes all connections and rolls back uncommitted work.',{modal:true},'Stop');
       if(answer!=='Stop')return;
     }
-    activeQuery?.abort();sidecar?.dispose();sidecar=undefined;manual.clear();schemaCache.invalidate();updateBar();codeLens.refresh();
+    activeQuery?.abort();sidecar?.dispose();sidecar=undefined;manual.clear();connectedSessions.clear();schemaCache.invalidate();updateBar();codeLens.refresh();
     log.info('Sidecar','Sidecar stopped.');
   });
   register('disconnect',async node=>{
@@ -972,6 +995,7 @@ export function activate(context:vscode.ExtensionContext) {
     if(activeQuery)throw new Error('Wait for the current query to finish.');
     requireNoManual(source.id);
     await engine().disconnect(source.id);
+    connectedSessions.delete(source.id);
     schemaCache.invalidate(source.id);
     log.info(source.name,'Disconnected.');
     refresh.fire(undefined);
@@ -1122,8 +1146,17 @@ export function activate(context:vscode.ExtensionContext) {
   register('tableDdl',async(node,selected)=>{
     const tables=tableSelection<Node|ConsoleNode>(node,selected);
     await boundedTables(tables,async table=>{
-      const db=engine();await connect(table.source,db);
-      await showTableDdl({context,db,source:table.source,schema:table.schema,table:table.table,tableKind:table.tableKind},tables.length>1);
+      const delayMs=progressDelay();
+      await withDelayedProgress({title:`Loading DDL for ${table.schema}.${table.table}`,delayMs},async()=>{
+        const started=performance.now();
+        const db=engine();
+        await connect(table.source,db);
+        const connectMs=performance.now()-started;
+        const {fetchMs,editorMs}=await showTableDdl({context,db,source:table.source,schema:table.schema,table:table.table,tableKind:table.tableKind},tables.length>1);
+        if(table.source.driver==='oracle'||connectMs+fetchMs+editorMs>=delayMs){
+          log.info(table.source.driver,`Table DDL: connect ${Math.round(connectMs)} ms, fetch ${Math.round(fetchMs)} ms, editor ${Math.round(editorMs)} ms.`);
+        }
+      });
     });
   });
   register('openObject',async node=>{
@@ -1275,6 +1308,15 @@ export function activate(context:vscode.ExtensionContext) {
       void vscode.window.showInformationMessage(`VS Code DB: Showing the first ${shown.length} of ${all.length} tables in the ER diagram. Use “Choose Tables…” to pick specific tables.`);
     }
     const loadBatch=async(list:DiagramTarget[]):Promise<DiagramSourceTable[]>=>{
+      if(['oracle','mysql','sqlite'].includes(source.driver)){
+        const details=new Map<DiagramTarget,DiagramSourceTable['details']>();
+        for(const schema of new Set(list.map(t=>t.schema))){
+          const group=list.filter(t=>t.schema===schema);
+          const rows=await db.diagramDetails(source.id,schema,group.map(t=>t.name));
+          group.forEach((t,i)=>details.set(t,rows[i]));
+        }
+        return list.map(t=>({...t,kind:t.kind??'table',details:details.get(t)!}));
+      }
       const out:DiagramSourceTable[]=[];
       const concurrency=8;
       for(let i=0;i<list.length;i+=concurrency){
@@ -1320,27 +1362,25 @@ export function activate(context:vscode.ExtensionContext) {
 
   const openDiagramPanel=async(source:Source,targets:DiagramTarget[],title?:string,includeRefs=false)=>{
     const db=engine();
-    const diagram=await vscode.window.withProgress(
-      {location:vscode.ProgressLocation.Notification,title:`Building ER Diagram${title?` · ${title}`:''}`},
-      ()=>loadDiagramData(source,targets,title,includeRefs)
-    );
-    if(!diagram.tables.length){
-      void vscode.window.showInformationMessage('VS Code DB: No tables available to display in the ER diagram.');
-      return;
-    }
-    log.info(source.name,`Opened ER Diagram for ${diagram.title} (${diagram.tables.length} tables, ${diagram.edges.length} FKs, ${diagram.inferredEdges.length} inferred).`);
-    showDiagram(context,diagram,{
+    const started=performance.now();
+    let metadataMs=0;
+    const diagram=loadDiagramData(source,targets,title,includeRefs).then(data=>{
+      metadataMs=performance.now()-started;
+      return data;
+    });
+    await showDiagram(context,title??targets[0].schema,diagram,{
+      onRendered:()=>log.info(source.driver,`ER Diagram: metadata and layout ${Math.round(metadataMs)} ms, first render ${Math.round(performance.now()-started)} ms.`),
       onOpenTable:(s,t)=>{
         void openTable({context,db,source,schema:s,table:t,beforeWrite:()=>checkGridWrite(source.id)}).catch(report);
       },
       onPickTables:async current=>{
-        const schema=diagram.schema||current[0]?.schema||await pickSchemaForSource(source,'ER Diagram: Choose schema');
+        const schema=current[0]?.schema||await pickSchemaForSource(source,'ER Diagram: Choose schema');
         if(!schema)return undefined;
         const nextTargets=await pickTablesForDiagram(source,schema,current);
         if(!nextTargets?.length)return undefined;
         const nextTitle=nextTargets.length===1?`${schema}.${nextTargets[0].name}`:`${schema} (${nextTargets.length} tables)`;
-        return vscode.window.withProgress(
-          {location:vscode.ProgressLocation.Notification,title:`Updating ER Diagram · ${nextTitle}`},
+        return withDelayedProgress(
+          {title:`Updating ER Diagram · ${nextTitle}`,delayMs:progressDelay()},
           ()=>loadDiagramData(source,nextTargets,nextTitle,false)
         );
       }
@@ -1420,15 +1460,17 @@ export function activate(context:vscode.ExtensionContext) {
       await connect(src,db);
       const list=await db.tables(src.id,sch);
       const out:SchemaTableSnapshot[]=[];
-      for(const t of list){
-        const details=await db.tableDetails(src.id,sch,t.name);
-        out.push({name:t.name,kind:t.kind,details});
+      const concurrency=8;
+      for(let i=0;i<list.length;i+=concurrency){
+        const chunk=list.slice(i,i+concurrency);
+        const settled=await Promise.all(chunk.map(async t=>({name:t.name,kind:t.kind,details:await db.tableDetails(src.id,sch,t.name)})));
+        out.push(...settled);
       }
       return out;
     };
-    const reportData=await vscode.window.withProgress({
-      location:vscode.ProgressLocation.Notification,
-      title:`Comparing ${leftSource.name}.${leftSchema} ↔ ${rightSource.name}.${rightSchema}`
+    const reportData=await withDelayedProgress({
+      title:`Comparing ${leftSource.name}.${leftSchema} ↔ ${rightSource.name}.${rightSchema}`,
+      delayMs:progressDelay()
     },async()=>{
       const [leftTables,rightTables]=await Promise.all([loadSnapshot(leftSource!,leftSchema!),loadSnapshot(rightSource,rightSchema)]);
       return compareSchemas({
@@ -1485,10 +1527,14 @@ export function activate(context:vscode.ExtensionContext) {
     return {document,text,from:lens.from,to:lens.to};
   };
   const fixedTarget=async(document:vscode.TextDocument,lens:StatementLensTarget):Promise<SqlTarget>=>{
-    const sources=await syncSources();
     editorSqlInput(lens);
     const binding=sql.get(document)!;
-    const source=sources.find(item=>item.id===binding.sourceId);
+    let source=sourcesSynced?known.get(binding.sourceId):undefined;
+    if(!source){
+      const sources=await syncSources();
+      editorSqlInput(lens);
+      source=sources.find(item=>item.id===binding.sourceId);
+    }
     if(!source)throw staleStatement();
     return {binding,source};
   };
@@ -1518,16 +1564,15 @@ export function activate(context:vscode.ExtensionContext) {
       if(lens)editorSqlInput(lens);
       if(!stmts.length){void vscode.window.showInformationMessage('VS Code DB: No SQL statement at the cursor.');return;}
       const stmt=stmts[0].text;
-      const nodes=await vscode.window.withProgress({
-        location:vscode.ProgressLocation.Notification,
+      const nodes=await withDelayedProgress({
         title:`Explaining plan on ${source.name}`,
-        cancellable:true
-      },async(_progress,token)=>{
-        const cancel=token.onCancellationRequested(()=>abort.abort());
-        try{
-          const console=source.driver==='postgres'?binding.console:undefined;
-          return await db.explain({id:source.id,statement:stmt,schema:binding.schema,console,manual:console?Boolean(tx):undefined},abort.signal);
-        }finally{cancel.dispose();}
+        cancellable:true,
+        delayMs:progressDelay(),
+        signal:abort.signal,
+        onCancel:()=>abort.abort()
+      },async()=>{
+        const console=source.driver==='postgres'?binding.console:undefined;
+        return await db.explain({id:source.id,statement:stmt,schema:binding.schema,console,manual:console?Boolean(tx):undefined},abort.signal);
       });
       if(abort.signal.aborted){log.warn(source.name,'Explain plan cancelled.');return;}
       log.info(source.name,`Explain plan returned ${nodes.length} node(s).`);
@@ -1553,60 +1598,90 @@ export function activate(context:vscode.ExtensionContext) {
       const console=source.driver==='postgres'?binding.console:undefined;
       const queryOptions={id:source.id,maxRows,schema:binding.schema,console,manual:console?Boolean(tx):undefined,capture};
 
-      // Inspect statements in range for parameters & unsafe DML/DDL checks
-      const previewStmts=await db.statements(source.id,text,from,to).catch(error=>{if(lens)throw error;return [];});
-      if(lens)checkFixedStatement(text,previewStmts,lens);
-      if(previewStmts.length){
-        const sliceText=previewStmts.map(s=>s.text).join(';\n');
-        // 1. Query parameters (:param / ${param})
-        if(settings().get<boolean>('promptParameters',true)){
-          const params=uniqueSqlParameters(sliceText);
-          if(params.length){
-            const values:Record<string,string>={};
-            for(const name of params){
-              const val=await vscode.window.showInputBox({
-                title:`SQL Parameter · :${name}`,
-                prompt:`Value for parameter “${name}” (type NULL for SQL NULL; numbers are unquoted)`,
-                value:lastParams.get(name)??''
-              });
-              if(val===undefined)return; // cancelled
-              lastParams.set(name,val);
-              values[name]=val;
+      // Inspect statements only when CodeLens verification, parameters, or unsafe DML/DDL guards apply.
+      const inspectSlice=from<to?text.slice(from,to):text;
+      const mayHaveParams=settings().get<boolean>('promptParameters',true)&&/(?::[a-zA-Z_][a-zA-Z0-9_]*|\$\{[a-zA-Z_][a-zA-Z0-9_]*\})/.test(inspectSlice);
+      const mayBeUnsafe=!source.readOnly&&settings().get<boolean>('confirmUnsafeStatements',true)&&/\b(?:delete|update|truncate|drop)\b/i.test(inspectSlice);
+      let preparsed:StatementSpan[]|undefined;
+      if(lens||mayHaveParams||mayBeUnsafe){
+        const previewStmts=await db.statements(source.id,text,from,to).catch(error=>{if(lens)throw error;return [];});
+        if(lens)checkFixedStatement(text,previewStmts,lens);
+        if(previewStmts.length){
+          preparsed=previewStmts;
+          const sliceText=previewStmts.map(s=>s.text).join(';\n');
+          // 1. Query parameters (:param / ${param})
+          if(mayHaveParams){
+            const params=uniqueSqlParameters(sliceText);
+            if(params.length){
+              const values:Record<string,string>={};
+              for(const name of params){
+                const val=await vscode.window.showInputBox({
+                  title:`SQL Parameter · :${name}`,
+                  prompt:`Value for parameter “${name}” (type NULL for SQL NULL; numbers are unquoted)`,
+                  value:lastParams.get(name)??''
+                });
+                if(val===undefined)return; // cancelled
+                lastParams.set(name,val);
+                values[name]=val;
+              }
+              text=substituteSqlParameters(sliceText,values,source.driver);
+              from=0;to=text.length;
+              preparsed=undefined;
+              if(lens){
+                const substituted=await db.statements(source.id,text,from,to);
+                if(substituted.length!==1)throw staleStatement();
+                preparsed=substituted;
+              }
             }
-            text=substituteSqlParameters(sliceText,values,source.driver);
-            from=0;to=text.length;
-            if(lens&&(await db.statements(source.id,text,from,to)).length!==1)throw staleStatement();
           }
-        }
-        // 2. Unsafe statement guard (writable connections)
-        if(!source.readOnly&&settings().get<boolean>('confirmUnsafeStatements',true)){
-          const toCheck=from===0&&to===text.length?[text]:previewStmts.map(s=>s.text);
-          const warnings=detectUnsafeStatements(toCheck);
-          if(warnings.length){
-            const detail=warnings.map(w=>`• ${w.summary}`).join('\n');
-            const answer=await vscode.window.showWarningMessage(
-              `Potentially destructive SQL on “${source.name}”:\n${detail}\n\nProceed with execution?`,
-              {modal:true},'Run Anyway'
-            );
-            if(answer!=='Run Anyway')return;
+          // 2. Unsafe statement guard (writable connections)
+          if(mayBeUnsafe){
+            const toCheck=from===0&&to===text.length?[text]:previewStmts.map(s=>s.text);
+            const warnings=detectUnsafeStatements(toCheck);
+            if(warnings.length){
+              const detail=warnings.map(w=>`• ${w.summary}`).join('\n');
+              const answer=await vscode.window.showWarningMessage(
+                `Potentially destructive SQL on “${source.name}”:\n${detail}\n\nProceed with execution?`,
+                {modal:true},'Run Anyway'
+              );
+              if(answer!=='Run Anyway')return;
+            }
           }
         }
       }
 
-      const outcomes=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:`Querying ${formatResultSourceLabel(source,binding.schema)}`,cancellable:true},async (_progress,token)=>{
-        const cancel=token.onCancellationRequested(()=>abort.abort());
-        if(token.isCancellationRequested)abort.abort();
-        try {
-          if(lens)editorSqlInput(lens);
-          if(!abort.signal.aborted)await connect(source,db);
+      const executeOnce=()=>db.query({
+        ...queryOptions,text,from,to,maxStatements:settings().get<number>('maxStatements',500),
+        ...(preparsed?{statements:preparsed}:{})
+      },abort.signal);
+
+      const outcomes=await withDelayedProgress({
+        title:`Querying ${formatResultSourceLabel(source,binding.schema)}`,
+        cancellable:true,
+        delayMs:progressDelay(),
+        signal:abort.signal,
+        onCancel:()=>abort.abort()
+      },async ()=>{
+        if(lens)editorSqlInput(lens);
+        if(!abort.signal.aborted)await connect(source,db);
+        if(abort.signal.aborted)return [];
+        if(lens)editorSqlInput(lens);
+        if(tx)validManual(txKey(source,binding),db);
+        try{
+          return await executeOnce();
+        }catch(error){
           if(abort.signal.aborted)return [];
-          if(lens)editorSqlInput(lens);
-          if(tx)validManual(txKey(source,binding),db);
-          return await db.query({
-            ...queryOptions,text,from,to,maxStatements:settings().get<number>('maxStatements',500)
-          },abort.signal)
-            .catch(error=>{if(abort.signal.aborted)return [];throw error;});
-        } finally {cancel.dispose();}
+          const code=error instanceof Error&&'data' in error&&error.data&&typeof error.data==='object'&&'code' in error.data?error.data.code:undefined;
+          if(code==='NO_SESSION'){
+            connectedSessions.delete(source.id);
+            if(!tx){
+              await connect(source,db,true);
+              if(abort.signal.aborted)return [];
+              return await executeOnce().catch(err=>{if(abort.signal.aborted)return [];throw err;});
+            }
+          }
+          throw error;
+        }
       });
       if(outcomes.length){
         log.queryBatch(source.name,binding.schema,outcomes);
@@ -1727,7 +1802,6 @@ export function activate(context:vscode.ExtensionContext) {
         if(owner)void workbench.follow(owner);
       }
       updateBar();
-      codeLens.refresh();
     }),
     vscode.workspace.onDidCloseTextDocument(document=>{
       statementLenses.forget(document);
@@ -1740,7 +1814,7 @@ export function activate(context:vscode.ExtensionContext) {
     }),
     vscode.workspace.onDidChangeConfiguration(event=>{
       if(event.affectsConfiguration('vscode-db.serverPath')||event.affectsConfiguration('vscode-db.oracleTnsAdmin')){
-        activeQuery?.abort();sidecar?.dispose();sidecar=undefined;schemaCache.invalidate();sourcesSynced=false;hydrateAttempted=false;refresh.fire(undefined);updateBar();codeLens.refresh();
+        activeQuery?.abort();sidecar?.dispose();sidecar=undefined;connectedSessions.clear();schemaCache.invalidate();sourcesSynced=false;hydrateAttempted=false;lastSourcesSnapshot='';refresh.fire(undefined);updateBar();codeLens.refresh();
       }
       if(event.affectsConfiguration('vscode-db.showEditorCodeLens')||event.affectsConfiguration('vscode-db.showStatementCodeLens')){
         codeLens.refresh();
@@ -1748,5 +1822,8 @@ export function activate(context:vscode.ExtensionContext) {
     })
   );
   updateBar();
+  if(vscode.workspace.isTrusted){
+    warmupTimer=setTimeout(()=>{warmupTimer=undefined;hydrateKnownSources();},100);
+  }
   return {engine,provider,sql,get resultsVisible(){return workbench.visible;},showResults:(source:string,outcomes:Outcome[])=>workbench.show('integration-fixture','SQL Results',source,outcomes)};
 }

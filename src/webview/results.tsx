@@ -41,6 +41,10 @@ type Active={row:number;column:number;initial?:string|null;dialog:boolean};
 type DraftChange={row:number;column:number;value:string|null};
 type DraftEdit={changes:DraftChange[];deleted:number[];added:number[]};
 const emptyDraft:DraftEdit={changes:[],deleted:[],added:[]};
+const ROW_HEIGHT=24;
+const VIRTUAL_THRESHOLD=60;
+const VIRTUAL_OVERSCAN=12;
+const numericTypePattern=/^(?:u?int|tinyint|smallint|bigint|float|double|real|decimal|numeric|number|serial)/i;
 
 function range(a:number,b:number):number[] {
   const lo=Math.min(a,b),hi=Math.max(a,b);
@@ -142,14 +146,19 @@ function Results({tableMode}:{tableMode:boolean}){
   const draft=currentDraft??emptyDraft;
   const draftChanges=draft.changes;
   const pageLength=rowsDetail?.rows.length??0;
-  const changedRows=new Set([...draftChanges.map(change=>change.row),...draft.deleted,...draft.added]);
+  const deletedRowSet=useMemo(()=>new Set(draft.deleted),[draft.deleted]);
+  const changedRows=useMemo(()=>new Set([...draftChanges.map(change=>change.row),...draft.deleted,...draft.added]),[draftChanges,draft.deleted,draft.added]);
   const editing=changedRows.size>0;
   const stagedByCell=useMemo(()=>new Map(draftChanges.map(change=>[
     `${change.row}:${change.column}`,change.value
   ])),[draftChanges]);
   const allColIndices=useMemo(()=>rowsDetail?rowsDetail.columns.map((_,i)=>i):[],[rowsDetail]);
-  const selectedRowSet=new Set(selection?.rows);
-  const selectedColSet=new Set(selection?.columns);
+  const numericCols=useMemo(()=>rowsDetail?rowsDetail.columns.map(c=>numericTypePattern.test(c.typeName)):[],[rowsDetail]);
+  const selectedRowSet=useMemo(()=>new Set(selection?.rows),[selection?.rows]);
+  const selectedColSet=useMemo(()=>new Set(selection?.columns),[selection?.columns]);
+  const colRefs=useRef<(HTMLTableColElement|null)[]>([]);
+  const [viewport,setViewport]=useState({top:0,height:600});
+  const scrollRaf=useRef(0);
   const [active,setActive]=useState<Active>();
   const [chart,setChart]=useState(false);
   const [panel,setPanel]=useState<Panel>();
@@ -198,6 +207,48 @@ function Results({tableMode}:{tableMode:boolean}){
     const rows=filtered?candidates.filter(i=>matches.matched.has(i)):candidates;
     return [...rows,...draft.added];
   },[candidates,search,matches,draft.added]);
+  const visibleIndexMap=useMemo(()=>new Map(visible.map((rowId,idx)=>[rowId,idx])),[visible]);
+
+  useEffect(()=>{
+    const el=grid.current;
+    if(!el)return;
+    const updateHeight=()=>setViewport(prev=>prev.height===el.clientHeight?prev:{top:el.scrollTop,height:el.clientHeight||600});
+    updateHeight();
+    if(typeof ResizeObserver==='undefined')return;
+    const observer=new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return ()=>observer.disconnect();
+  },[runId,chart,panel,bottom]);
+
+  useEffect(()=>()=>{if(scrollRaf.current)cancelAnimationFrame(scrollRaf.current);},[]);
+
+  const onGridScroll=useCallback(()=>{
+    if(scrollRaf.current)return;
+    scrollRaf.current=requestAnimationFrame(()=>{
+      scrollRaf.current=0;
+      const el=grid.current;
+      if(!el)return;
+      const top=el.scrollTop,height=el.clientHeight||600;
+      setViewport(prev=>Math.abs(prev.top-top)<ROW_HEIGHT&&prev.height===height?prev:{top,height});
+    });
+  },[]);
+
+  const scrollCellIntoView=useCallback((row:number,column:number)=>{
+    const el=grid.current;
+    if(!el)return;
+    const target=el.querySelector(`[data-row="${row}"][data-column="${column}"]`);
+    if(target){
+      target.scrollIntoView({block:'nearest',inline:'nearest'});
+      return;
+    }
+    const idx=visibleIndexMap.get(row);
+    if(idx===undefined)return;
+    const y=idx*ROW_HEIGHT;
+    const viewHeight=Math.max(ROW_HEIGHT,el.clientHeight-ROW_HEIGHT);
+    if(y<el.scrollTop)el.scrollTop=y;
+    else if(y+ROW_HEIGHT>el.scrollTop+viewHeight)el.scrollTop=y-viewHeight+ROW_HEIGHT;
+    setViewport({top:el.scrollTop,height:el.clientHeight||600});
+  },[visibleIndexMap]);
 
   function changeSearch(next:typeof search){
     setSelection(undefined);
@@ -218,11 +269,11 @@ function Results({tableMode}:{tableMode:boolean}){
     if(!currentMatch||!searchOpen)return;
     const {row,column}=currentMatch;
     selectCell(row,column,false);
-    grid.current?.querySelector(`[data-row="${row}"][data-column="${column}"]`)?.scrollIntoView({block:'nearest',inline:'nearest'});
-  },[currentMatch,searchOpen]);
+    scrollCellIntoView(row,column);
+  },[currentMatch,searchOpen,scrollCellIntoView]);
 
   useEffect(()=>{
-    setShowOutput(false);setWidths([]);setExporting(false);
+    setShowOutput(false);setWidths([]);setExporting(false);setViewport(prev=>({...prev,top:0}));
   },[runId,statement]);
   useEffect(()=>{
     setSelection(undefined);setMenu(undefined);setActive(undefined);setFilter(undefined);
@@ -231,15 +282,22 @@ function Results({tableMode}:{tableMode:boolean}){
   },[runId,statement,rowsDetail?.offset,state.pageSize,table]);
 
   function resizeColumn(column:number,start:number,width:number){
-    const move=(event:PointerEvent)=>setWidths(current=>{
-      const next=current.slice();
-      next[column]=Math.max(78,width+event.clientX-start);
-      return next;
-    });
+    let latest=width;
+    const colEl=colRefs.current[column];
+    const move=(event:PointerEvent)=>{
+      latest=Math.max(78,width+event.clientX-start);
+      if(colEl)colEl.style.width=`${latest}px`;
+    };
     const stop=()=>{
       window.removeEventListener('pointermove',move);
       window.removeEventListener('pointerup',stop);
       window.removeEventListener('pointercancel',stop);
+      setWidths(current=>{
+        if(current[column]===latest)return current;
+        const next=current.slice();
+        next[column]=latest;
+        return next;
+      });
     };
     window.addEventListener('pointermove',move);
     window.addEventListener('pointerup',stop);
@@ -414,7 +472,7 @@ function Results({tableMode}:{tableMode:boolean}){
   },[rowsDetail,selection,stagedByCell,menu,panel]);
 
   function rowRange(from:number,to:number){
-    return range(visible.indexOf(from),visible.indexOf(to)).map(i=>visible[i]);
+    return range(visibleIndexMap.get(from)??-1,visibleIndexMap.get(to)??-1).map(i=>visible[i]);
   }
 
   function selectCell(r:number,c:number,shift:boolean) {
@@ -515,12 +573,12 @@ function Results({tableMode}:{tableMode:boolean}){
       return;
     }
     if(selection&&e.key==='Tab'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
-      const index=visible.indexOf(selection.focus.row)*allColIndices.length+selection.focus.column+(e.shiftKey?-1:1);
+      const index=(visibleIndexMap.get(selection.focus.row)??-1)*allColIndices.length+selection.focus.column+(e.shiftKey?-1:1);
       if(index<0||index>=visible.length*allColIndices.length)return;
       e.preventDefault();
       const row=visible[Math.floor(index/allColIndices.length)],column=index%allColIndices.length;
       selectCell(row,column,false);
-      grid.current?.querySelector(`[data-row="${row}"][data-column="${column}"]`)?.scrollIntoView({block:'nearest',inline:'nearest'});
+      scrollCellIntoView(row,column);
       return;
     }
     const arrows:Record<string,number[]>={ArrowUp:[-1,0],ArrowDown:[1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};
@@ -528,25 +586,28 @@ function Results({tableMode}:{tableMode:boolean}){
     if(!delta)return;
     e.preventDefault();
     const cur=selection?.focus??{row:visible[0],column:0};
-    const nr=visible[Math.max(0,Math.min(visible.length-1,visible.indexOf(cur.row)+delta[0]))];
+    const curIdx=visibleIndexMap.get(cur.row)??0;
+    const nr=visible[Math.max(0,Math.min(visible.length-1,curIdx+delta[0]))];
     const nc=Math.max(0,Math.min(rowsDetail.columns.length-1,cur.column+delta[1]));
     selectCell(nr,nc,e.shiftKey);
-    grid.current?.querySelector(`[data-row="${nr}"][data-column="${nc}"]`)?.scrollIntoView({block:'nearest',inline:'nearest'});
+    scrollCellIntoView(nr,nc);
   }
 
+  const globalKeyHandler=useRef<(e:globalThis.KeyboardEvent)=>void>(undefined);
+  globalKeyHandler.current=(e:globalThis.KeyboardEvent)=>{
+    if(document.querySelector('dialog[open]')||showOutput||exporting||filter||(!table&&!state.tabs?.some(t=>t.id===runId&&t.statement===statement)))return;
+    if(e.isComposing||!rowsDetail||active?.dialog||cell||!(e.ctrlKey||e.metaKey))return;
+    if(e.key==='Enter'&&editing){e.preventDefault();saveEdits();}
+    if(e.key.toLowerCase()==='f'){
+      e.preventDefault();setChart(false);setSearchOpen(true);
+      document.querySelector<HTMLInputElement>('.search input')?.select();
+    }
+  };
   useEffect(()=>{
-    const key=(e:globalThis.KeyboardEvent)=>{
-      if(document.querySelector('dialog[open]')||showOutput||exporting||filter||(!table&&!state.tabs?.some(t=>t.id===runId&&t.statement===statement)))return;
-      if(e.isComposing||!rowsDetail||active?.dialog||cell||!(e.ctrlKey||e.metaKey))return;
-      if(e.key==='Enter'&&editing){e.preventDefault();saveEdits();}
-      if(e.key.toLowerCase()==='f'){
-        e.preventDefault();setChart(false);setSearchOpen(true);
-        document.querySelector<HTMLInputElement>('.search input')?.select();
-      }
-    };
-    window.addEventListener('keydown',key);
-    return ()=>window.removeEventListener('keydown',key);
-  });
+    const listener=(e:globalThis.KeyboardEvent)=>globalKeyHandler.current?.(e);
+    window.addEventListener('keydown',listener);
+    return ()=>window.removeEventListener('keydown',listener);
+  },[]);
 
   const jsonColumn=active&&/^jsonb?$/i.test(edit?.columns[active.column].typeName??'');
   const inspectValue=()=> {
@@ -679,13 +740,13 @@ function Results({tableMode}:{tableMode:boolean}){
         required={!!jsonColumn}
         json={!!jsonColumn||looksLikeJson(valueAt(active.row,active.column))}
         onCancel={()=>finish()} onApply={value=>{stageEdit(active.row,active.column,value);finish();}}/>}
-      {chart?<ResultChart columns={detail.columns} rows={visible.filter(i=>!draft.deleted.includes(i)).map(i=>allColIndices.map(j=>valueAt(i,j)))}/>:
+      {chart?<ResultChart columns={detail.columns} rows={visible.filter(i=>!deletedRowSet.has(i)).map(i=>allColIndices.map(j=>valueAt(i,j)))}/>:
       <div className="result-body" data-bottom={bottom}>
-        <section key={runId} ref={grid} className="grid" aria-label="Query data" aria-busy={busy} tabIndex={0} onKeyDown={onGridKeyDown}>
+        <section key={runId} ref={grid} className="grid" aria-label="Query data" aria-busy={busy} tabIndex={0} onKeyDown={onGridKeyDown} onScroll={visible.length>VIRTUAL_THRESHOLD?onGridScroll:undefined}>
           <table>
             <colgroup>
               <col style={{width:Math.max(40,String(detail.total).length*9+16)}}/>
-              {columnWidths.map((width,i)=><col key={i} style={{width:widths[i]??width}}/>)}
+              {columnWidths.map((width,i)=><col key={i} ref={el=>{colRefs.current[i]=el;}} style={{width:widths[i]??width}}/>)}
             </colgroup>
             <thead><tr>
               <th scope="col" className="row-hdr" title="Select all visible rows" aria-label="Select all visible rows" onClick={selectAllRows}></th>
@@ -724,48 +785,63 @@ function Results({tableMode}:{tableMode:boolean}){
               </th>;})}
             </tr></thead>
             <tbody>
-              {visible.map(i=>{
-                const added=i>=pageLength;
-                const deleted=draft.deleted.includes(i);
-                return <tr key={i} data-row-selected={selectedRowSet.has(i)&&selection?.columns.length===allColIndices.length||undefined}
-                  data-deleted={deleted||undefined} data-added={added||undefined}>
-                  <th scope="row" className="row-hdr" data-selected={selectedRowSet.has(i)||undefined}
-                    onClick={e=>{grid.current?.focus({preventScroll:true});selectRow(i,e.shiftKey,e.metaKey||e.ctrlKey);}}
-                    onContextMenu={e=>onContextMenuRow(e,i)}>{added?'+':detail.offset+i+1}</th>
-                  {detail.columns.map((field,j)=>{
-                    const changed=stagedByCell.has(`${i}:${j}`);
-                    const value=valueAt(i,j);
-                    const preview=changed||added?value:detail.rows[i][j].value;
-                    const expand=changed?!!value&&value.length>180:detail.rows[i]?.[j].expand;
-                    const label=`${field.name} on row ${detail.offset+i+1}`;
-                    const inline=active&&!active.dialog&&active.row===i&&active.column===j;
-                    const display=preview===null?'NULL':preview.slice(0,180).replace(/[\r\n]+/g,' ');
-                    const numeric=/^(?:u?int|tinyint|smallint|bigint|float|double|real|decimal|numeric|number|serial)/i.test(field.typeName);
-                    return <td key={j} data-numeric={numeric||undefined} data-row={i} data-column={j} data-modified={changed||undefined}
-                      data-match={matches.keys.has(`${i}:${j}`)||undefined}
-                      onMouseEnter={e=>{if(e.buttons===1&&selection&&!active)selectCell(i,j,true);}}
-                      onMouseDown={e=>{
-                        if(e.button===0&&e.target===e.currentTarget&&!active)selectCell(i,j,e.shiftKey);
-                      }}
-                      className={value===null?'null':undefined} data-selected={selectedRowSet.has(i)&&selectedColSet.has(j)||undefined}
-                      onClick={e=>{
-                        grid.current?.focus({preventScroll:true});
-                        if(e.detail===0||focus?.row!==i||focus.column!==j)selectCell(i,j,e.shiftKey);
-                      }}
-                      onDoubleClick={()=>perform({kind:'cell',row:i,column:j})}
-                      onContextMenu={e=>onContextMenuCell(e,i,j)}>
-                      {inline?<InlineEditor label={`Edit ${label}`} value={value} onApply={text=>stageEdit(i,j,text)}
-                        onCancel={()=>{stageEdit(i,j,active.initial);finish();}} onFinish={finish} onBlur={()=>setActive(undefined)}/>:
-                        <>
-                          {(expand||looksLikeJson(preview))&&<button className="cell" title="Open captured value"
-                            aria-label={`Open ${label}`} onDoubleClick={e=>e.stopPropagation()}
-                            onClick={e=>{e.stopPropagation();openValue(i,j);}}>↗</button>}
-                          {added&&!changed?'DEFAULT':display}{expand&&'…'}
-                        </>}
-                    </td>;
+              {(()=>{
+                const virtualize=visible.length>VIRTUAL_THRESHOLD;
+                const startIdx=virtualize?Math.max(0,Math.floor(viewport.top/ROW_HEIGHT)-VIRTUAL_OVERSCAN):0;
+                const endIdx=virtualize?Math.min(visible.length,Math.ceil((viewport.top+viewport.height)/ROW_HEIGHT)+VIRTUAL_OVERSCAN):visible.length;
+                const topPad=startIdx*ROW_HEIGHT;
+                const bottomPad=(visible.length-endIdx)*ROW_HEIGHT;
+                const rendered=virtualize?visible.slice(startIdx,endIdx):visible;
+                return <>
+                  {topPad>0&&<tr aria-hidden="true"><td colSpan={detail.columns.length+1} style={{height:topPad,padding:0,border:0}}/></tr>}
+                  {rendered.map(i=>{
+                    const added=i>=pageLength;
+                    const deleted=deletedRowSet.has(i);
+                    const rowSelected=selectedRowSet.has(i);
+                    const fullRowSelected=rowSelected&&selection?.columns.length===allColIndices.length;
+                    return <tr key={i} data-row-selected={fullRowSelected||undefined}
+                      data-deleted={deleted||undefined} data-added={added||undefined}>
+                      <th scope="row" className="row-hdr" data-selected={rowSelected||undefined}
+                        onClick={e=>{grid.current?.focus({preventScroll:true});selectRow(i,e.shiftKey,e.metaKey||e.ctrlKey);}}
+                        onContextMenu={e=>onContextMenuRow(e,i)}>{added?'+':detail.offset+i+1}</th>
+                      {detail.columns.map((field,j)=>{
+                        const cellKey=`${i}:${j}`;
+                        const changed=stagedByCell.has(cellKey);
+                        const value=valueAt(i,j);
+                        const preview=changed||added?value:detail.rows[i][j].value;
+                        const expand=changed?!!value&&value.length>180:detail.rows[i]?.[j].expand;
+                        const label=`${field.name} on row ${detail.offset+i+1}`;
+                        const inline=active&&!active.dialog&&active.row===i&&active.column===j;
+                        const display=preview===null?'NULL':preview.slice(0,180).replace(/[\r\n]+/g,' ');
+                        const numeric=numericCols[j];
+                        return <td key={j} data-numeric={numeric||undefined} data-row={i} data-column={j} data-modified={changed||undefined}
+                          data-match={matches.keys.has(cellKey)||undefined}
+                          onMouseEnter={e=>{if(e.buttons===1&&selection&&!active)selectCell(i,j,true);}}
+                          onMouseDown={e=>{
+                            if(e.button===0&&e.target===e.currentTarget&&!active)selectCell(i,j,e.shiftKey);
+                          }}
+                          className={value===null?'null':undefined} data-selected={rowSelected&&selectedColSet.has(j)||undefined}
+                          onClick={e=>{
+                            grid.current?.focus({preventScroll:true});
+                            if(e.detail===0||focus?.row!==i||focus.column!==j)selectCell(i,j,e.shiftKey);
+                          }}
+                          onDoubleClick={()=>perform({kind:'cell',row:i,column:j})}
+                          onContextMenu={e=>onContextMenuCell(e,i,j)}>
+                          {inline?<InlineEditor label={`Edit ${label}`} value={value} onApply={text=>stageEdit(i,j,text)}
+                            onCancel={()=>{stageEdit(i,j,active.initial);finish();}} onFinish={finish} onBlur={()=>setActive(undefined)}/>:
+                            <>
+                              {(expand||looksLikeJson(preview))&&<button className="cell" title="Open captured value"
+                                aria-label={`Open ${label}`} onDoubleClick={e=>e.stopPropagation()}
+                                onClick={e=>{e.stopPropagation();openValue(i,j);}}>↗</button>}
+                              {added&&!changed?'DEFAULT':display}{expand&&'…'}
+                            </>}
+                        </td>;
+                      })}
+                    </tr>;
                   })}
-                </tr>;
-              })}
+                  {bottomPad>0&&<tr aria-hidden="true"><td colSpan={detail.columns.length+1} style={{height:bottomPad,padding:0,border:0}}/></tr>}
+                </>;
+              })()}
             </tbody>
           </table>
           {!visible.length&&<p className="empty-grid">{filters.size||search.query?'No matching rows.':'No rows returned.'}</p>}

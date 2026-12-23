@@ -67,7 +67,7 @@ thead th.row-hdr{background:var(--surface)}
 .grid td{scroll-margin-inline-start:6ch;scroll-margin-block-start:25px;cursor:default}
 td.null{font-style:italic;color:var(--muted)}
 td[data-numeric]{text-align:right}
-tbody tr:hover{background:var(--vscode-list-hoverBackground)}
+tbody tr:not([aria-hidden]):hover{background:var(--vscode-list-hoverBackground)}
 td[data-match]{background:var(--vscode-editor-findMatchHighlightBackground,#ffc04555)}
 td[data-modified],tr[data-added] td{color:var(--vscode-textLink-foreground);background:color-mix(in srgb,var(--vscode-textLink-foreground) 9%,transparent)}
 td[data-selected],tr[data-row-selected] td{background:var(--vscode-editor-selectionBackground)}
