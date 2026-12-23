@@ -20,6 +20,11 @@ public sealed record ExecuteOptions(
     long MaxResultBytes = 32 * 1024 * 1024
 );
 
+public interface IDiagramProvider
+{
+    Task<List<TableDetails>> GetDiagramAsync(DbConnection conn, string schema, List<string> tables, CancellationToken ct);
+}
+
 /// <summary>
 /// Clean provider boundary for each supported database engine.
 /// Adding a new database requires implementing this interface (or subclassing DbProviderBase)
@@ -76,7 +81,8 @@ public interface IDbProvider
         int limit,
         List<SortSpec> sort,
         string? filter,
-        CancellationToken ct);
+        CancellationToken ct,
+        bool defaultPrimaryKeySort = false);
 
     Task<long> ApplyTableEditsAsync(
         DbConnection conn,

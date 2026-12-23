@@ -5,7 +5,7 @@ using Oracle.ManagedDataAccess.Client;
 using VsCodeDb.Server.Protocol;
 using VsCodeDb.Server.Sql;
 
-public sealed class OracleProvider : DbProviderBase
+public sealed class OracleProvider : DbProviderBase, IDiagramProvider
 {
     public override string Driver => "oracle";
     public override bool SupportsEnforcedReadOnly => true;
@@ -95,27 +95,91 @@ public sealed class OracleProvider : DbProviderBase
             ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
         var comment = commentRows.FirstOrDefault()?.GetValueOrDefault("COMMENTS");
 
-        var pkCols = (await QueryRowsAsync(conn,
-            """
-            SELECT cc.COLUMN_NAME
+        var details = await ReadMetadataAsync(conn, schema, [table], false, ct).ConfigureAwait(false);
+        var trigRows = await QueryRowsAsync(conn,
+            "SELECT TRIGGER_NAME, TRIGGER_TYPE, TRIGGERING_EVENT FROM ALL_TRIGGERS WHERE TABLE_OWNER = :schema AND TABLE_NAME = :tbl ORDER BY TRIGGER_NAME",
+            ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
+
+        var triggers = trigRows.Select(r => new TriggerMeta
+        {
+            Name = r.GetValueOrDefault("TRIGGER_NAME") ?? "",
+            Timing = r.GetValueOrDefault("TRIGGER_TYPE") ?? "",
+            Events = r.GetValueOrDefault("TRIGGERING_EVENT") ?? ""
+        }).ToList();
+
+        return details[0] with { Comment = comment, Triggers = triggers };
+    }
+
+    public Task<List<TableDetails>> GetDiagramAsync(DbConnection conn, string schema, List<string> tables, CancellationToken ct)
+        => ReadMetadataAsync(conn, schema, tables, true, ct);
+
+    private static async Task<List<TableDetails>> ReadMetadataAsync(
+        DbConnection conn, string schema, List<string> tables, bool diagram, CancellationToken ct)
+    {
+        // Only generated bind names enter the SQL. Oracle binds parameters in occurrence order.
+        var placeholders = string.Join(", ", tables.Select((_, i) => $":t{i}"));
+        var parameters = new (string, object?)[tables.Count + 1];
+        parameters[0] = ("schema", schema);
+        for (var i = 0; i < tables.Count; i++) parameters[i + 1] = ($"t{i}", tables[i]);
+
+        var pkRows = await QueryRowsAsync(conn,
+            $"""
+            SELECT c.TABLE_NAME, cc.COLUMN_NAME
             FROM ALL_CONSTRAINTS c
             JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME
-            WHERE c.OWNER = :schema AND c.TABLE_NAME = :tbl AND c.CONSTRAINT_TYPE = 'P'
+            WHERE c.OWNER = :schema AND c.TABLE_NAME IN ({placeholders}) AND c.CONSTRAINT_TYPE = 'P'
             ORDER BY cc.POSITION
-            """, ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false))
-            .Select(r => r.GetValueOrDefault("COLUMN_NAME") ?? "")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            """, ct, parameters).ConfigureAwait(false);
 
-        var colRows = await QueryRowsAsync(conn,
-            """
-            SELECT c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE,
-                   c.NULLABLE, c.DATA_DEFAULT, m.COMMENTS
-            FROM ALL_TAB_COLUMNS c
-            LEFT JOIN ALL_COL_COMMENTS m ON m.OWNER = c.OWNER AND m.TABLE_NAME = c.TABLE_NAME AND m.COLUMN_NAME = c.COLUMN_NAME
-            WHERE c.OWNER = :schema AND c.TABLE_NAME = :tbl
+        // IDENTITY_COLUMN was introduced in 12c. Virtual columns are exposed by ALL_TAB_COLS on 11g.
+        var identity = !diagram && int.TryParse(conn.ServerVersion.Split('.')[0], out var major) && major >= 12
+            ? ", c.IDENTITY_COLUMN" : "";
+        var colRows = await QueryColumnRowsAsync(conn,
+            $"""
+            SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.DATA_PRECISION, c.DATA_SCALE,
+                   c.NULLABLE{(diagram ? "" : ", c.DATA_DEFAULT, c.VIRTUAL_COLUMN, m.COMMENTS")}{identity}
+            FROM ALL_TAB_COLS c
+            {(diagram ? "" : "LEFT JOIN ALL_COL_COMMENTS m ON m.OWNER = c.OWNER AND m.TABLE_NAME = c.TABLE_NAME AND m.COLUMN_NAME = c.COLUMN_NAME")}
+            WHERE c.OWNER = :schema AND c.TABLE_NAME IN ({placeholders}) AND c.HIDDEN_COLUMN = 'NO'
             ORDER BY c.COLUMN_ID
-            """, ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
+            """, ct, parameters).ConfigureAwait(false);
 
+        var idxRows = await QueryRowsAsync(conn,
+            $"""
+            SELECT i.TABLE_NAME, i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, ic.COLUMN_POSITION, c.CONSTRAINT_TYPE
+            FROM ALL_INDEXES i
+            JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME
+            LEFT JOIN ALL_CONSTRAINTS c ON c.OWNER = i.TABLE_OWNER AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME AND c.CONSTRAINT_TYPE IN ('P','U')
+            WHERE i.TABLE_OWNER = :schema AND i.TABLE_NAME IN ({placeholders})
+            ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION
+            """, ct, parameters).ConfigureAwait(false);
+
+        var fkRows = await QueryRowsAsync(conn,
+            $"""
+            SELECT c.TABLE_NAME, c.CONSTRAINT_NAME, cc.COLUMN_NAME, rc.OWNER AS REF_OWNER, rc.TABLE_NAME AS REF_TABLE, rcc.COLUMN_NAME AS REF_COL, cc.POSITION
+            FROM ALL_CONSTRAINTS c
+            JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME
+            JOIN ALL_CONSTRAINTS rc ON rc.OWNER = c.R_OWNER AND rc.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME
+            JOIN ALL_CONS_COLUMNS rcc ON rcc.OWNER = rc.OWNER AND rcc.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND rcc.POSITION = cc.POSITION
+            WHERE c.OWNER = :schema AND c.TABLE_NAME IN ({placeholders}) AND c.CONSTRAINT_TYPE = 'R'
+            ORDER BY c.CONSTRAINT_NAME, cc.POSITION
+            """, ct, parameters).ConfigureAwait(false);
+
+        static string TableName(Dictionary<string, string?> row) => row["TABLE_NAME"]!;
+        var primary = pkRows.ToLookup(TableName);
+        var columns = colRows.ToLookup(TableName);
+        var indexes = idxRows.ToLookup(TableName);
+        var references = fkRows.ToLookup(TableName);
+        return tables.Select(table => BuildDetails(schema, table, primary[table], columns[table],
+            indexes[table], references[table])).ToList();
+    }
+
+    private static TableDetails BuildDetails(string schema, string table,
+        IEnumerable<Dictionary<string, string?>> pkRows, IEnumerable<Dictionary<string, string?>> colRows,
+        IEnumerable<Dictionary<string, string?>> idxRows, IEnumerable<Dictionary<string, string?>> fkRows)
+    {
+        var pkCols = pkRows.Select(r => r.GetValueOrDefault("COLUMN_NAME") ?? "")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var columns = colRows.Select(r =>
         {
             var name = r.GetValueOrDefault("COLUMN_NAME") ?? "";
@@ -133,26 +197,22 @@ public sealed class OracleProvider : DbProviderBase
                 fullType = $"{dt}({len})";
             }
 
+            var isVirtual = r.GetValueOrDefault("VIRTUAL_COLUMN") == "YES";
+            var isIdentity = r.GetValueOrDefault("IDENTITY_COLUMN") == "YES";
+            var colDefault = r.GetValueOrDefault("DATA_DEFAULT")?.Trim();
+            if (isVirtual || string.IsNullOrEmpty(colDefault)) colDefault = null;
+
             return new DetailColumn
             {
                 Name = name,
                 DataType = fullType,
                 Nullable = string.Equals(r.GetValueOrDefault("NULLABLE"), "Y", StringComparison.OrdinalIgnoreCase),
-                Default = r.GetValueOrDefault("DATA_DEFAULT")?.Trim(),
+                Generated = isVirtual || isIdentity,
+                Default = colDefault,
                 PrimaryKey = pkCols.Contains(name),
                 Comment = r.GetValueOrDefault("COMMENTS")
             };
         }).ToList();
-
-        var idxRows = await QueryRowsAsync(conn,
-            """
-            SELECT i.INDEX_NAME, i.UNIQUENESS, ic.COLUMN_NAME, ic.COLUMN_POSITION, c.CONSTRAINT_TYPE
-            FROM ALL_INDEXES i
-            JOIN ALL_IND_COLUMNS ic ON ic.INDEX_OWNER = i.OWNER AND ic.INDEX_NAME = i.INDEX_NAME
-            LEFT JOIN ALL_CONSTRAINTS c ON c.OWNER = i.TABLE_OWNER AND c.TABLE_NAME = i.TABLE_NAME AND c.INDEX_NAME = i.INDEX_NAME AND c.CONSTRAINT_TYPE IN ('P','U')
-            WHERE i.TABLE_OWNER = :schema AND i.TABLE_NAME = :tbl
-            ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION
-            """, ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
 
         var indexes = idxRows
             .GroupBy(r => r.GetValueOrDefault("INDEX_NAME") ?? "")
@@ -169,17 +229,6 @@ public sealed class OracleProvider : DbProviderBase
                 };
             }).ToList();
 
-        var fkRows = await QueryRowsAsync(conn,
-            """
-            SELECT c.CONSTRAINT_NAME, cc.COLUMN_NAME, rc.OWNER AS REF_OWNER, rc.TABLE_NAME AS REF_TABLE, rcc.COLUMN_NAME AS REF_COL, cc.POSITION
-            FROM ALL_CONSTRAINTS c
-            JOIN ALL_CONS_COLUMNS cc ON cc.OWNER = c.OWNER AND cc.CONSTRAINT_NAME = c.CONSTRAINT_NAME
-            JOIN ALL_CONSTRAINTS rc ON rc.OWNER = c.R_OWNER AND rc.CONSTRAINT_NAME = c.R_CONSTRAINT_NAME
-            JOIN ALL_CONS_COLUMNS rcc ON rcc.OWNER = rc.OWNER AND rcc.CONSTRAINT_NAME = rc.CONSTRAINT_NAME AND rcc.POSITION = cc.POSITION
-            WHERE c.OWNER = :schema AND c.TABLE_NAME = :tbl AND c.CONSTRAINT_TYPE = 'R'
-            ORDER BY c.CONSTRAINT_NAME, cc.POSITION
-            """, ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
-
         var foreignKeys = fkRows
             .GroupBy(r => r.GetValueOrDefault("CONSTRAINT_NAME") ?? "")
             .Select(g => new ForeignKeyMeta
@@ -192,25 +241,7 @@ public sealed class OracleProvider : DbProviderBase
                 RefColumns = g.Select(r => r.GetValueOrDefault("REF_COL") ?? "").ToList()
             }).ToList();
 
-        var trigRows = await QueryRowsAsync(conn,
-            "SELECT TRIGGER_NAME, TRIGGER_TYPE, TRIGGERING_EVENT FROM ALL_TRIGGERS WHERE TABLE_OWNER = :schema AND TABLE_NAME = :tbl ORDER BY TRIGGER_NAME",
-            ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
-
-        var triggers = trigRows.Select(r => new TriggerMeta
-        {
-            Name = r.GetValueOrDefault("TRIGGER_NAME") ?? "",
-            Timing = r.GetValueOrDefault("TRIGGER_TYPE") ?? "",
-            Events = r.GetValueOrDefault("TRIGGERING_EVENT") ?? ""
-        }).ToList();
-
-        return new TableDetails
-        {
-            Comment = comment,
-            Columns = columns,
-            Indexes = indexes,
-            ForeignKeys = foreignKeys,
-            Triggers = triggers
-        };
+        return new TableDetails { Columns = columns, Indexes = indexes, ForeignKeys = foreignKeys };
     }
 
     public override async Task<List<GrantMeta>> GetTableGrantsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
@@ -266,14 +297,57 @@ public sealed class OracleProvider : DbProviderBase
     public override async Task<string> GetTableDdlAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
         var rows = await QueryRowsAsync(conn,
-            "SELECT DBMS_METADATA.GET_DDL('TABLE', :tbl, :schema) AS DDL FROM DUAL",
-            ct, ("tbl", table), ("schema", schema)).ConfigureAwait(false);
-        var ddl = rows.FirstOrDefault()?.GetValueOrDefault("DDL")?.Trim();
-        if (!string.IsNullOrWhiteSpace(ddl)) return ddl;
-        throw new StructuredError("DDL_UNAVAILABLE", $"DDL not available for '{schema}.{table}'.");
+            """
+            SELECT OBJECT_TYPE
+            FROM ALL_OBJECTS
+            WHERE OWNER = :schema AND OBJECT_NAME = :tbl AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
+            ORDER BY CASE OBJECT_TYPE WHEN 'MATERIALIZED VIEW' THEN 0 WHEN 'VIEW' THEN 1 ELSE 2 END
+            """, ct, ("schema", schema), ("tbl", table)).ConfigureAwait(false);
+        var kind = rows.FirstOrDefault()?.GetValueOrDefault("OBJECT_TYPE") switch
+        {
+            "VIEW" => "VIEW",
+            "MATERIALIZED VIEW" => "MATERIALIZED_VIEW",
+            _ => "TABLE"
+        };
+        return await ReadDdlAsync(conn, kind, schema, table, ct).ConfigureAwait(false);
     }
 
-    public override async Task<string> GetObjectDdlAsync(DbConnection conn, string schema, string kind, string name, CancellationToken ct)
+    // ALL_TAB_COLS.DATA_DEFAULT is an Oracle LONG column, which returns empty unless InitialLONGFetchSize != 0.
+    private static async Task<List<Dictionary<string, string?>>> QueryColumnRowsAsync(
+        DbConnection conn, string sql, CancellationToken ct, params (string Name, object? Value)[] parameters)
+    {
+        using var cmd = ((OracleConnection)conn).CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 60;
+        cmd.InitialLONGFetchSize = -1;
+        foreach (var (name, val) in parameters)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = name;
+            p.Value = val ?? DBNull.Value;
+            cmd.Parameters.Add(p);
+        }
+
+        var list = new List<Dictionary<string, string?>>();
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        int fieldCount = reader.FieldCount;
+        var names = new string[fieldCount];
+        for (int i = 0; i < fieldCount; i++) names[i] = reader.GetName(i);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var dict = new Dictionary<string, string?>(fieldCount, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < fieldCount; i++)
+            {
+                dict[names[i]] = reader.IsDBNull(i)
+                    ? null
+                    : FormatCellValue(reader.GetValue(i));
+            }
+            list.Add(dict);
+        }
+        return list;
+    }
+
+    public override Task<string> GetObjectDdlAsync(DbConnection conn, string schema, string kind, string name, CancellationToken ct)
     {
         var oracleKind = kind.ToUpperInvariant() switch
         {
@@ -285,11 +359,26 @@ public sealed class OracleProvider : DbProviderBase
             _ => throw new StructuredError("DDL_UNAVAILABLE", $"Unsupported Oracle object kind '{kind}'.")
         };
 
-        var rows = await QueryRowsAsync(conn,
-            "SELECT DBMS_METADATA.GET_DDL(:kind, :name, :schema) AS DDL FROM DUAL",
-            ct, ("kind", oracleKind), ("name", name), ("schema", schema)).ConfigureAwait(false);
-        var ddl = rows.FirstOrDefault()?.GetValueOrDefault("DDL")?.Trim();
-        if (!string.IsNullOrWhiteSpace(ddl)) return ddl;
+        return ReadDdlAsync(conn, oracleKind, schema, name, ct);
+    }
+
+    private static async Task<string> ReadDdlAsync(DbConnection conn, string kind, string schema, string name, CancellationToken ct)
+    {
+        using var cmd = ((OracleConnection)conn).CreateCommand();
+        cmd.CommandText = "SELECT DBMS_METADATA.GET_DDL(:kind, :name, :schema) FROM DUAL";
+        cmd.CommandTimeout = 60;
+        cmd.BindByName = true;
+        cmd.Parameters.Add("kind", OracleDbType.Varchar2).Value = kind;
+        cmd.Parameters.Add("name", OracleDbType.Varchar2).Value = name;
+        cmd.Parameters.Add("schema", OracleDbType.Varchar2).Value = schema;
+        // GET_DDL returns one CLOB that we always consume in full.
+        cmd.InitialLOBFetchSize = -1;
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (await reader.ReadAsync(ct).ConfigureAwait(false) && !reader.IsDBNull(0))
+        {
+            var ddl = reader.GetString(0).Trim();
+            if (ddl.Length > 0) return ddl;
+        }
         throw new StructuredError("DDL_UNAVAILABLE", $"DDL not available for {kind} '{schema}.{name}'.");
     }
 

@@ -9,12 +9,15 @@ using System.Text.Json.Serialization;
 
 /// <summary>
 /// High-performance JSON-RPC 2.0 over stdio transport using Content-Length framing.
-/// Zero third-party dependencies; supports concurrent request handling and bounded frames.
+/// Uses buffered reads and pooled single-write frames to minimize syscalls and allocations.
 /// </summary>
 public sealed class JsonRpcTransport : IDisposable
 {
     private const int MaxHeaderBytes = 8192;
     private const int MaxFrameBytes = 48 * 1024 * 1024;
+    private const int ReadBufferSize = 64 * 1024;
+
+    private static ReadOnlySpan<byte> HeaderDelimiter => "\r\n\r\n"u8;
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -27,6 +30,10 @@ public sealed class JsonRpcTransport : IDisposable
     private readonly Stream _output;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly Func<string, JsonElement?, CancellationToken, Task<object?>> _handler;
+
+    private readonly byte[] _readBuf = new byte[ReadBufferSize];
+    private int _readPos;
+    private int _readLen;
 
     public JsonRpcTransport(
         Stream input,
@@ -52,17 +59,20 @@ public sealed class JsonRpcTransport : IDisposable
 
                 // Dispatch registers cancellation synchronously before the next frame.
                 var task = ProcessMessageAsync(payload, ct);
-                lock (inflightLock)
-                {
-                    inflight.Add(task);
-                }
-                _ = task.ContinueWith(t =>
+                if (!task.IsCompleted)
                 {
                     lock (inflightLock)
                     {
-                        inflight.Remove(t);
+                        inflight.Add(task);
                     }
-                }, TaskScheduler.Default);
+                    _ = task.ContinueWith(t =>
+                    {
+                        lock (inflightLock)
+                        {
+                            inflight.Remove(t);
+                        }
+                    }, TaskScheduler.Default);
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -154,54 +164,47 @@ public sealed class JsonRpcTransport : IDisposable
 
     private async Task<byte[]?> ReadFrameAsync(CancellationToken ct)
     {
-        var headerBuf = new List<byte>(128);
-        var single = new byte[1];
-        var matched = 0;
+        int headerStart = _readPos;
+        int contentLength;
 
         while (true)
         {
-            var n = await _input.ReadAsync(single.AsMemory(0, 1), ct).ConfigureAwait(false);
+            var available = _readBuf.AsSpan(_readPos, _readLen - _readPos);
+            var delimIdx = available.IndexOf(HeaderDelimiter);
+            if (delimIdx >= 0)
+            {
+                if (delimIdx + 4 > MaxHeaderBytes)
+                    throw new InvalidDataException("JSON-RPC header exceeds safe size limit.");
+
+                contentLength = ParseContentLength(available[..delimIdx]);
+                _readPos += delimIdx + 4;
+                break;
+            }
+
+            if (available.Length >= MaxHeaderBytes)
+                throw new InvalidDataException("JSON-RPC header exceeds safe size limit.");
+
+            // Compact unread bytes to the start of the buffer before reading more.
+            if (_readPos > 0)
+            {
+                var remaining = _readLen - _readPos;
+                if (remaining > 0)
+                {
+                    Buffer.BlockCopy(_readBuf, _readPos, _readBuf, 0, remaining);
+                }
+                _readPos = 0;
+                _readLen = remaining;
+            }
+
+            var n = await _input.ReadAsync(_readBuf.AsMemory(_readLen, _readBuf.Length - _readLen), ct).ConfigureAwait(false);
             if (n == 0)
             {
-                if (headerBuf.Count == 0) return null;
+                if (_readLen == 0) return null;
                 throw new EndOfStreamException();
             }
-
-            var b = single[0];
-            headerBuf.Add(b);
-            if (headerBuf.Count > MaxHeaderBytes)
-            {
-                throw new InvalidDataException("JSON-RPC header exceeds safe size limit.");
-            }
-
-            matched = (matched, b) switch
-            {
-                (0, (byte)'\r') => 1,
-                (1, (byte)'\n') => 2,
-                (2, (byte)'\r') => 3,
-                (3, (byte)'\n') => 4,
-                (_, (byte)'\r') => 1,
-                _ => 0
-            };
-
-            if (matched == 4) break;
-        }
-
-        var headerText = Encoding.ASCII.GetString(headerBuf.ToArray(), 0, headerBuf.Count - 4);
-        int contentLength = -1;
-        foreach (var rawLine in headerText.Split("\r\n"))
-        {
-            var colon = rawLine.IndexOf(':');
-            if (colon <= 0) continue;
-            var name = rawLine[..colon].Trim();
-            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-            {
-                var value = rawLine[(colon + 1)..].Trim();
-                if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out contentLength))
-                {
-                    throw new InvalidDataException("Invalid Content-Length header.");
-                }
-            }
+            _readLen += n;
+            headerStart = 0;
+            _ = headerStart;
         }
 
         if (contentLength <= 0 || contentLength > MaxFrameBytes)
@@ -211,6 +214,22 @@ public sealed class JsonRpcTransport : IDisposable
 
         var body = new byte[contentLength];
         var read = 0;
+
+        // Drain any body bytes already present in the read buffer.
+        var buffered = _readLen - _readPos;
+        if (buffered > 0)
+        {
+            var take = Math.Min(buffered, contentLength);
+            Buffer.BlockCopy(_readBuf, _readPos, body, 0, take);
+            _readPos += take;
+            read += take;
+            if (_readPos == _readLen)
+            {
+                _readPos = 0;
+                _readLen = 0;
+            }
+        }
+
         while (read < contentLength)
         {
             var chunk = await _input.ReadAsync(body.AsMemory(read, contentLength - read), ct).ConfigureAwait(false);
@@ -221,10 +240,41 @@ public sealed class JsonRpcTransport : IDisposable
         return body;
     }
 
+    private static int ParseContentLength(ReadOnlySpan<byte> headerBytes)
+    {
+        var headerText = Encoding.ASCII.GetString(headerBytes);
+        int contentLength = -1;
+        foreach (var rawLine in headerText.Split("\r\n"))
+        {
+            var colon = rawLine.IndexOf(':');
+            if (colon <= 0) continue;
+            var name = rawLine.AsSpan(0, colon).Trim();
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = rawLine.AsSpan(colon + 1).Trim();
+                if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out contentLength))
+                {
+                    throw new InvalidDataException("Invalid Content-Length header.");
+                }
+            }
+        }
+        return contentLength;
+    }
+
     private async Task WriteResultAsync(JsonElement id, object? result, CancellationToken ct)
     {
-        var envelope = new { jsonrpc = "2.0", id, result };
-        await WriteFrameAsync(JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions), ct).ConfigureAwait(false);
+        var buffer = new ArrayBufferWriter<byte>(512);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("jsonrpc"u8, "2.0"u8);
+            writer.WritePropertyName("id"u8);
+            id.WriteTo(writer);
+            writer.WritePropertyName("result"u8);
+            JsonSerializer.Serialize(writer, result, result?.GetType() ?? typeof(object), JsonOptions);
+            writer.WriteEndObject();
+        }
+        await WriteFrameAsync(buffer.WrittenMemory, ct).ConfigureAwait(false);
     }
 
     private async Task WriteErrorAsync(JsonElement? id, int code, string message, object? data, CancellationToken ct)
@@ -248,24 +298,36 @@ public sealed class JsonRpcTransport : IDisposable
         await WriteFrameAsync(JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions), ct).ConfigureAwait(false);
     }
 
-    private async Task WriteFrameAsync(byte[] body, CancellationToken ct)
+    private async Task WriteFrameAsync(ReadOnlyMemory<byte> body, CancellationToken ct)
     {
         if (body.Length > MaxFrameBytes)
         {
             throw new StructuredError("RESULT_TOO_LARGE", "Result exceeds the 48 MiB transport limit. Use fewer rows or select fewer columns.");
         }
 
-        var header = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n");
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        Span<byte> headerBuf = stackalloc byte[64];
+        var headerLen = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n", headerBuf);
+        var totalLen = headerLen + body.Length;
+        var rented = ArrayPool<byte>.Shared.Rent(totalLen);
         try
         {
-            await _output.WriteAsync(header, ct).ConfigureAwait(false);
-            await _output.WriteAsync(body, ct).ConfigureAwait(false);
-            await _output.FlushAsync(ct).ConfigureAwait(false);
+            headerBuf[..headerLen].CopyTo(rented);
+            body.Span.CopyTo(rented.AsSpan(headerLen));
+
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await _output.WriteAsync(rented.AsMemory(0, totalLen), ct).ConfigureAwait(false);
+                await _output.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            _writeLock.Release();
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 

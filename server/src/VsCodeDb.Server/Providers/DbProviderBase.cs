@@ -117,12 +117,19 @@ public abstract partial class DbProviderBase : IDbProvider
     }
 
     // Default System.Text.Json escaping needs at most six bytes per UTF-16 unit.
-    // Count safe ASCII exactly without allocating a second buffer for each value.
+    // Fast-path printable safe ASCII without per-char encoder calls.
     private static long EscapedBytes(string text)
     {
         long bytes = text.Length;
-        foreach (var ch in text)
-            if (ch > 127 || System.Text.Encodings.Web.JavaScriptEncoder.Default.WillEncode(ch)) bytes += 5;
+        var span = text.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            char ch = span[i];
+            if (ch < 0x20 || ch >= 0x7F || ch is '"' or '\\' or '<' or '>' or '&' or '\'' or '+')
+            {
+                bytes += 5;
+            }
+        }
         return bytes;
     }
 
@@ -154,8 +161,9 @@ public abstract partial class DbProviderBase : IDbProvider
             };
         }
 
-        var columns = new List<ColumnMeta>(reader.FieldCount);
-        for (int i = 0; i < reader.FieldCount; i++)
+        int fieldCount = reader.FieldCount;
+        var columns = new List<ColumnMeta>(fieldCount);
+        for (int i = 0; i < fieldCount; i++)
         {
             string typeName;
             try { typeName = reader.GetDataTypeName(i); }
@@ -168,14 +176,14 @@ public abstract partial class DbProviderBase : IDbProvider
             });
         }
 
-        var rows = new List<List<string?>>();
+        var maxRows = Math.Max(1, options.MaxRows);
+        var cellLimit = Math.Max(64, options.CellLimit);
+        var rows = new List<List<string?>>(Math.Min(maxRows, 256));
         var truncated = new List<CutCell>();
         var hasMore = false;
         long totalBytes = 128 + columns.Sum(c => 32 + EscapedBytes(c.Name) + EscapedBytes(c.TypeName));
         if (totalBytes > options.MaxResultBytes)
             throw new StructuredError("RESULT_TOO_LARGE", "Result columns exceeded the byte limit.");
-        var maxRows = Math.Max(1, options.MaxRows);
-        var cellLimit = Math.Max(64, options.CellLimit);
 
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -185,15 +193,15 @@ public abstract partial class DbProviderBase : IDbProvider
                 break;
             }
 
-            var row = new List<string?>(reader.FieldCount);
+            var row = new List<string?>(fieldCount);
             totalBytes += 3;
             int rowIdx = rows.Count;
-            for (int colIdx = 0; colIdx < reader.FieldCount; colIdx++)
+            for (int colIdx = 0; colIdx < fieldCount; colIdx++)
             {
                 totalBytes += 5; // null plus separator, or quotes and array framing
                 if (totalBytes > options.MaxResultBytes)
                     throw new StructuredError("RESULT_TOO_LARGE", "Query result exceeded the byte limit.");
-                if (await reader.IsDBNullAsync(colIdx, ct).ConfigureAwait(false))
+                if (reader.IsDBNull(colIdx))
                 {
                     row.Add(null);
                     continue;
@@ -245,11 +253,18 @@ public abstract partial class DbProviderBase : IDbProvider
         int limit,
         List<SortSpec> sort,
         string? filter,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool defaultPrimaryKeySort = false)
     {
         var details = await GetTableDetailsAsync(conn, schema, table, ct).ConfigureAwait(false);
-        var sortTuples = sort.Select(s => (s.Column, s.Descending)).ToList();
-        var sql = SqlDialect.BuildPagedSelect(Driver, schema, table, filter, sortTuples, Math.Max(0, offset), Math.Clamp(limit, 1, 1000));
+        var sortTuples = sort.Count > 0
+            ? sort.Select(s => (s.Column, s.Descending)).ToList()
+            : defaultPrimaryKeySort
+                ? details.Columns.Where(c => c.PrimaryKey).Select(c => (c.Name, false)).ToList()
+                : [];
+        var legacyOracle = Driver == "oracle" && int.TryParse(conn.ServerVersion.Split('.')[0], out var major) && major < 12;
+        var sql = SqlDialect.BuildPagedSelect(Driver, schema, table, filter, sortTuples, Math.Max(0, offset),
+            Math.Clamp(limit, 1, 1000), legacyOracle ? details.Columns.Select(c => c.Name).ToList() : null);
         var payload = await ExecuteStatementAsync(conn, null, sql, new ExecuteOptions(limit, int.MaxValue, 120), ct).ConfigureAwait(false);
         return new TablePageResult
         {
@@ -439,18 +454,65 @@ public abstract partial class DbProviderBase : IDbProvider
 
         var list = new List<Dictionary<string, string?>>();
         using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        int fieldCount = reader.FieldCount;
+        var names = new string[fieldCount];
+        for (int i = 0; i < fieldCount; i++) names[i] = reader.GetName(i);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            var dict = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < reader.FieldCount; i++)
+            var dict = new Dictionary<string, string?>(fieldCount, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < fieldCount; i++)
             {
-                dict[reader.GetName(i)] = await reader.IsDBNullAsync(i, ct).ConfigureAwait(false)
+                dict[names[i]] = reader.IsDBNull(i)
                     ? null
                     : FormatCellValue(reader.GetValue(i));
             }
             list.Add(dict);
         }
         return list;
+    }
+
+    protected static async Task<List<List<Dictionary<string, string?>>>> QueryMultiResultRowsAsync(
+        DbConnection conn,
+        DbTransaction? tx,
+        string sql,
+        CancellationToken ct,
+        params (string Name, object? Value)[] parameters)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 60;
+        foreach (var (name, val) in parameters)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = name;
+            p.Value = val ?? DBNull.Value;
+            cmd.Parameters.Add(p);
+        }
+
+        var sets = new List<List<Dictionary<string, string?>>>();
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        do
+        {
+            var list = new List<Dictionary<string, string?>>();
+            int fieldCount = reader.FieldCount;
+            var names = new string[fieldCount];
+            for (int i = 0; i < fieldCount; i++) names[i] = reader.GetName(i);
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var dict = new Dictionary<string, string?>(fieldCount, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < fieldCount; i++)
+                {
+                    dict[names[i]] = reader.IsDBNull(i)
+                        ? null
+                        : FormatCellValue(reader.GetValue(i));
+                }
+                list.Add(dict);
+            }
+            sets.Add(list);
+        }
+        while (await reader.NextResultAsync(ct).ConfigureAwait(false));
+        return sets;
     }
 
     protected static async Task<string?> QueryScalarStringAsync(DbConnection conn, string sql, CancellationToken ct)
@@ -465,6 +527,8 @@ public abstract partial class DbProviderBase : IDbProvider
     public static string FormatCellValue(object value) => value switch
     {
         string s => s,
+        int i => i.ToString(CultureInfo.InvariantCulture),
+        long l => l.ToString(CultureInfo.InvariantCulture),
         bool b => b ? "true" : "false",
         byte[] bytes => "0x" + Convert.ToHexString(bytes),
         DateTime dt => dt.Kind == DateTimeKind.Utc

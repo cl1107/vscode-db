@@ -5,7 +5,7 @@ using Microsoft.Data.Sqlite;
 using VsCodeDb.Server.Protocol;
 using VsCodeDb.Server.Sql;
 
-public sealed class SqliteProvider : DbProviderBase
+public sealed class SqliteProvider : DbProviderBase, IDiagramProvider
 {
     public override string Driver => "sqlite";
     public override bool SupportsEnforcedReadOnly => true;
@@ -85,7 +85,18 @@ public sealed class SqliteProvider : DbProviderBase
     public override Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
         => ReadDetailsAsync(conn, null, schema, table, ct);
 
-    protected override async Task<TableDetails> ReadDetailsAsync(DbConnection conn, DbTransaction? tx, string schema, string table, CancellationToken ct)
+    public async Task<List<TableDetails>> GetDiagramAsync(DbConnection conn, string schema, List<string> tables, CancellationToken ct)
+    {
+        var details = new List<TableDetails>(tables.Count);
+        foreach (var table in tables)
+            details.Add(await ReadMetadataAsync(conn, null, schema, table, true, ct).ConfigureAwait(false));
+        return details;
+    }
+
+    protected override Task<TableDetails> ReadDetailsAsync(DbConnection conn, DbTransaction? tx, string schema, string table, CancellationToken ct)
+        => ReadMetadataAsync(conn, tx, schema, table, false, ct);
+
+    private async Task<TableDetails> ReadMetadataAsync(DbConnection conn, DbTransaction? tx, string schema, string table, bool diagram, CancellationToken ct)
     {
         var quotedSchema = SqlDialect.QuoteIdent(schema, Driver);
         var quotedTable = SqlDialect.QuoteIdent(table, Driver);
@@ -158,6 +169,8 @@ public sealed class SqliteProvider : DbProviderBase
                 RefColumns = toCols
             });
         }
+
+        if (diagram) return new TableDetails { Columns = columns, Indexes = indexes, ForeignKeys = foreignKeys };
 
         var trigRows = await QueryRowsAsync(conn, tx,
             $"SELECT name FROM {quotedSchema}.sqlite_master WHERE type = 'trigger' AND tbl_name = @tbl ORDER BY name;",

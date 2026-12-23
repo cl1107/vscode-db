@@ -78,11 +78,11 @@ public sealed class SqlServerProvider : DbProviderBase
 
     public override async Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
-        var colRows = await QueryRowsAsync(conn,
+        var sets = await QueryMultiResultRowsAsync(conn, null,
             """
             SELECT c.name AS name,
                    TYPE_NAME(c.user_type_id) +
-                     CASE WHEN TYPE_NAME(c.user_type_id) IN ('varchar','nvarchar','char','nchar','varbinary')
+                     CASE WHEN TYPE_NAME(c.user_type_id) IN ('varchar','nvarchar','char','nchar','varbinary','binary')
                           THEN '(' + CASE WHEN c.max_length = -1 THEN 'MAX'
                                           WHEN TYPE_NAME(c.user_type_id) IN ('nvarchar','nchar') THEN CAST(c.max_length/2 AS VARCHAR(10))
                                           ELSE CAST(c.max_length AS VARCHAR(10)) END + ')'
@@ -91,10 +91,15 @@ public sealed class SqlServerProvider : DbProviderBase
                           ELSE '' END AS data_type,
                    c.is_nullable AS nullable,
                    dc.definition AS col_default,
+                   c.is_identity, c.is_computed, c.system_type_id,
+                   cc.definition AS expression_sql, cc.is_persisted,
+                   icl.seed_value, icl.increment_value,
                    CASE WHEN pk.column_id IS NOT NULL THEN 1 ELSE 0 END AS primary_key
             FROM sys.columns c
             JOIN sys.objects o ON o.object_id = c.object_id
             JOIN sys.schemas s ON s.schema_id = o.schema_id
+            LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+            LEFT JOIN sys.identity_columns icl ON icl.object_id = c.object_id AND icl.column_id = c.column_id
             LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
             LEFT JOIN (
               SELECT ic.object_id, ic.column_id
@@ -104,20 +109,7 @@ public sealed class SqlServerProvider : DbProviderBase
             ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
             WHERE s.name = @schema AND o.name = @table
             ORDER BY c.column_id;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
 
-        var columns = colRows.Select(r => new DetailColumn
-        {
-            Name = r.GetValueOrDefault("name") ?? "",
-            DataType = r.GetValueOrDefault("data_type") ?? "",
-            Nullable = r.GetValueOrDefault("nullable") is "true" or "1",
-            Default = r.GetValueOrDefault("col_default"),
-            PrimaryKey = r.GetValueOrDefault("primary_key") is "1" or "true",
-            Comment = null
-        }).ToList();
-
-        var idxRows = await QueryRowsAsync(conn,
-            """
             SELECT i.name AS name, i.is_unique, i.is_primary_key, i.is_unique_constraint, c.name AS col_name, ic.key_ordinal
             FROM sys.indexes i
             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
@@ -126,7 +118,50 @@ public sealed class SqlServerProvider : DbProviderBase
             JOIN sys.schemas s ON s.schema_id = o.schema_id
             WHERE s.name = @schema AND o.name = @table AND i.name IS NOT NULL
             ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal;
+
+            SELECT fk.name AS name, c1.name AS col_name, s2.name AS ref_schema, o2.name AS ref_table, c2.name AS ref_col, fkc.constraint_column_id
+            FROM sys.foreign_keys fk
+            JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+            JOIN sys.objects o1 ON o1.object_id = fk.parent_object_id
+            JOIN sys.schemas s1 ON s1.schema_id = o1.schema_id
+            JOIN sys.columns c1 ON c1.object_id = o1.object_id AND c1.column_id = fkc.parent_column_id
+            JOIN sys.objects o2 ON o2.object_id = fk.referenced_object_id
+            JOIN sys.schemas s2 ON s2.schema_id = o2.schema_id
+            JOIN sys.columns c2 ON c2.object_id = o2.object_id AND c2.column_id = fkc.referenced_column_id
+            WHERE s1.name = @schema AND o1.name = @table
+            ORDER BY fk.name, fkc.constraint_column_id;
+
+            SELECT tr.name AS name,
+                   CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END AS timing,
+                   te.type_desc AS event_desc
+            FROM sys.triggers tr
+            JOIN sys.objects o ON o.object_id = tr.parent_id
+            JOIN sys.schemas s ON s.schema_id = o.schema_id
+            LEFT JOIN sys.trigger_events te ON te.object_id = tr.object_id
+            WHERE s.name = @schema AND o.name = @table
+            ORDER BY tr.name, te.type_desc;
             """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
+
+        var colRows = sets.Count > 0 ? sets[0] : [];
+        var idxRows = sets.Count > 1 ? sets[1] : [];
+        var fkRows = sets.Count > 2 ? sets[2] : [];
+        var trigRows = sets.Count > 3 ? sets[3] : [];
+
+        var columns = colRows.Select(r => new DetailColumn
+        {
+            Name = r.GetValueOrDefault("name") ?? "",
+            DataType = r.GetValueOrDefault("data_type") ?? "",
+            Nullable = r.GetValueOrDefault("nullable") is "true" or "1",
+            Generated = r["is_identity"] is "1" or "true" || r["is_computed"] is "1" or "true" || r["system_type_id"] == "189",
+            GenerationSql = r["is_identity"] is "1" or "true"
+                ? $"IDENTITY({r["seed_value"]},{r["increment_value"]})"
+                : r["expression_sql"] is string expression
+                    ? $"AS {expression}" + (r["is_persisted"] is "1" or "true" ? " PERSISTED" : "")
+                    : null,
+            Default = r.GetValueOrDefault("col_default"),
+            PrimaryKey = r.GetValueOrDefault("primary_key") is "1" or "true",
+            Comment = null
+        }).ToList();
 
         var indexes = idxRows
             .GroupBy(r => r.GetValueOrDefault("name") ?? "")
@@ -145,21 +180,6 @@ public sealed class SqlServerProvider : DbProviderBase
                 };
             }).ToList();
 
-        var fkRows = await QueryRowsAsync(conn,
-            """
-            SELECT fk.name AS name, c1.name AS col_name, s2.name AS ref_schema, o2.name AS ref_table, c2.name AS ref_col, fkc.constraint_column_id
-            FROM sys.foreign_keys fk
-            JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
-            JOIN sys.objects o1 ON o1.object_id = fk.parent_object_id
-            JOIN sys.schemas s1 ON s1.schema_id = o1.schema_id
-            JOIN sys.columns c1 ON c1.object_id = o1.object_id AND c1.column_id = fkc.parent_column_id
-            JOIN sys.objects o2 ON o2.object_id = fk.referenced_object_id
-            JOIN sys.schemas s2 ON s2.schema_id = o2.schema_id
-            JOIN sys.columns c2 ON c2.object_id = o2.object_id AND c2.column_id = fkc.referenced_column_id
-            WHERE s1.name = @schema AND o1.name = @table
-            ORDER BY fk.name, fkc.constraint_column_id;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-
         var foreignKeys = fkRows
             .GroupBy(r => r.GetValueOrDefault("name") ?? "")
             .Select(g => new ForeignKeyMeta
@@ -172,26 +192,14 @@ public sealed class SqlServerProvider : DbProviderBase
                 RefColumns = g.Select(r => r.GetValueOrDefault("ref_col") ?? "").ToList()
             }).ToList();
 
-        var trigRows = await QueryRowsAsync(conn,
-            """
-            SELECT tr.name AS name,
-                   CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END AS timing,
-                   STRING_AGG(te.type_desc, ', ') AS events
-            FROM sys.triggers tr
-            JOIN sys.objects o ON o.object_id = tr.parent_id
-            JOIN sys.schemas s ON s.schema_id = o.schema_id
-            LEFT JOIN sys.trigger_events te ON te.object_id = tr.object_id
-            WHERE s.name = @schema AND o.name = @table
-            GROUP BY tr.name, tr.is_instead_of_trigger
-            ORDER BY tr.name;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-
-        var triggers = trigRows.Select(r => new TriggerMeta
-        {
-            Name = r.GetValueOrDefault("name") ?? "",
-            Timing = r.GetValueOrDefault("timing") ?? "",
-            Events = r.GetValueOrDefault("events") ?? ""
-        }).ToList();
+        var triggers = trigRows
+            .GroupBy(r => (Name: r.GetValueOrDefault("name") ?? "", Timing: r.GetValueOrDefault("timing") ?? ""))
+            .Select(g => new TriggerMeta
+            {
+                Name = g.Key.Name,
+                Timing = g.Key.Timing,
+                Events = string.Join(", ", g.Select(r => r.GetValueOrDefault("event_desc")).Where(e => !string.IsNullOrWhiteSpace(e)).Distinct())
+            }).ToList();
 
         return new TableDetails
         {
@@ -355,10 +363,27 @@ public sealed class SqlServerProvider : DbProviderBase
 
     public override async Task<string> GetTableDdlAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
+        var viewRows = await QueryRowsAsync(conn,
+            """
+            SELECT OBJECT_DEFINITION(o.object_id) AS def
+            FROM sys.objects o
+            JOIN sys.schemas s ON s.schema_id = o.schema_id
+            WHERE s.name = @schema AND o.name = @table AND o.type = 'V';
+            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
+        if (viewRows.FirstOrDefault()?.GetValueOrDefault("def") is string vdef && !string.IsNullOrWhiteSpace(vdef))
+        {
+            return vdef.Trim();
+        }
+
         var details = await GetTableDetailsAsync(conn, schema, table, ct).ConfigureAwait(false);
         var lines = details.Columns.Select(c =>
         {
-            var def = c.Default is not null ? $" DEFAULT {c.Default}" : "";
+            if (c.GenerationSql?.StartsWith("AS ", StringComparison.Ordinal) == true)
+            {
+                var persistedNotNull = c.GenerationSql.EndsWith(" PERSISTED", StringComparison.Ordinal) && !c.Nullable ? " NOT NULL" : "";
+                return $"  {SqlDialect.QuoteIdent(c.Name, Driver)} {c.GenerationSql}{persistedNotNull}";
+            }
+            var def = c.GenerationSql != null ? $" {c.GenerationSql}" : c.Default is not null ? $" DEFAULT {c.Default}" : "";
             var nn = c.Nullable ? " NULL" : " NOT NULL";
             return $"  {SqlDialect.QuoteIdent(c.Name, Driver)} {c.DataType}{def}{nn}";
         }).ToList();

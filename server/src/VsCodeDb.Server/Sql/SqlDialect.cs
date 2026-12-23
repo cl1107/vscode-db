@@ -37,7 +37,8 @@ public static class SqlDialect
         string? filter,
         IReadOnlyList<(string Column, bool Descending)> sort,
         int offset,
-        int limit)
+        int limit,
+        IReadOnlyList<string>? legacyOracleColumns = null)
     {
         var target = QualifyTable(schema, table, driver);
         var whereClause = string.IsNullOrWhiteSpace(filter) ? "" : $" WHERE {filter}";
@@ -46,6 +47,19 @@ public static class SqlDialect
             : "";
 
         var fetchCount = limit + 1; // +1 to detect hasMore without COUNT(*)
+
+        if (driver == "oracle" && legacyOracleColumns != null)
+        {
+            // Oracle 11g needs an outer ROWNUM bound after sorting. Keep the row
+            // number out of the editable grid, including when a table defines RN.
+            var sorted = $"SELECT * FROM {target}{whereClause}{orderClause}";
+            if (offset == 0) return $"SELECT * FROM ({sorted}) WHERE ROWNUM <= {fetchCount}";
+            var alias = "DB_RN";
+            while (legacyOracleColumns.Contains(alias)) alias += "_";
+            var columns = string.Join(", ", legacyOracleColumns.Select(c => QuoteIdent(c, driver)));
+            return $"SELECT {columns} FROM (SELECT q.*, ROWNUM {alias} FROM ({sorted}) q " +
+                $"WHERE ROWNUM <= {(long)offset + fetchCount}) WHERE {alias} > {offset}";
+        }
 
         return driver switch
         {

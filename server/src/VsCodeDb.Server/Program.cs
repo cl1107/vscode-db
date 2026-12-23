@@ -35,7 +35,7 @@ AppDomain.CurrentDomain.ProcessExit += (_, _) =>
     try { shutdownCts.Cancel(); } catch { }
 };
 
-var profiles = new ProfileStore(storageDir, workspaceStorageDir);
+using var profiles = new ProfileStore(storageDir, workspaceStorageDir);
 var secrets = new SecretStore();
 var providers = new ProviderRegistry();
 using var tunnels = new SshTunnelManager();

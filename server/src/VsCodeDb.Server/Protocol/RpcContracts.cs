@@ -91,6 +91,9 @@ public sealed record ExecutionOutcome
 public sealed record DetailColumn
 {
     public bool? Generated { get; init; }
+    public bool? AutoIncrement { get; init; }
+    public bool? MutationKey { get; init; }
+    [JsonIgnore] public string? GenerationSql { get; init; }
     [JsonPropertyName("name")] public string Name { get; init; } = "";
     [JsonPropertyName("dataType")] public string DataType { get; init; } = "";
     [JsonPropertyName("nullable")] public bool Nullable { get; init; }

@@ -96,21 +96,20 @@ public sealed class PostgresProvider : DbProviderBase
 
     public override async Task<TableDetails> GetTableDetailsAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
-        var commentRows = await QueryRowsAsync(conn,
-            """
+        var major = ((NpgsqlConnection)conn).PostgreSqlVersion.Major;
+        var sets = await QueryMultiResultRowsAsync(conn, null,
+            $"""
             SELECT pg_catalog.obj_description(c.oid, 'pg_class') AS comment
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = @schema AND c.relname = @table;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-        var tableComment = commentRows.FirstOrDefault()?.GetValueOrDefault("comment");
 
-        var colRows = await QueryRowsAsync(conn,
-            """
             SELECT a.attname AS name,
                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
                    NOT a.attnotnull AS nullable,
                    pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS col_default,
+                   {(major >= 10 ? "a.attidentity" : "''")} AS identity_kind,
+                   {(major >= 12 ? "a.attgenerated" : "''")} AS generated_kind,
                    EXISTS (
                      SELECT 1 FROM pg_catalog.pg_index i
                      WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)
@@ -123,29 +122,18 @@ public sealed class PostgresProvider : DbProviderBase
             WHERE n.nspname = @schema AND c.relname = @table
               AND a.attnum > 0 AND NOT a.attisdropped
             ORDER BY a.attnum;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
 
-        var columns = colRows.Select(r => new DetailColumn
-        {
-            Name = r.GetValueOrDefault("name") ?? "",
-            DataType = r.GetValueOrDefault("data_type") ?? "",
-            Nullable = r.GetValueOrDefault("nullable") == "true",
-            Default = r.GetValueOrDefault("col_default"),
-            PrimaryKey = r.GetValueOrDefault("primary_key") == "true",
-            Comment = r.GetValueOrDefault("comment")
-        }).ToList();
-
-        var idxRows = await QueryRowsAsync(conn,
-            """
             SELECT ic.relname AS name,
                    i.indisunique AS is_unique,
                    i.indisprimary AS is_primary,
                    con.contype AS con_type,
-                   array_to_string(ARRAY(
-                     SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k + 1, true)
+                   array_to_json(ARRAY(
+                     SELECT COALESCE(a.attname::text, pg_catalog.pg_get_indexdef(i.indexrelid, k + 1, true))
                      FROM generate_subscripts(i.indkey, 1) AS k
+                     LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k]
+                     WHERE k < {(major >= 11 ? "i.indnkeyatts" : "i.indnatts")}
                      ORDER BY k
-                   ), ',') AS cols
+                   ))::text AS cols
             FROM pg_catalog.pg_index i
             JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -153,25 +141,7 @@ public sealed class PostgresProvider : DbProviderBase
             LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid
             WHERE n.nspname = @schema AND c.relname = @table
             ORDER BY i.indisprimary DESC, ic.relname;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
 
-        var indexes = idxRows.Select(r =>
-        {
-            var isPrimary = r.GetValueOrDefault("is_primary") == "true";
-            var isUnique = r.GetValueOrDefault("is_unique") == "true";
-            var conType = r.GetValueOrDefault("con_type");
-            var cols = (r.GetValueOrDefault("cols") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-            return new DetailIndex
-            {
-                Name = r.GetValueOrDefault("name") ?? "",
-                Unique = isUnique,
-                Columns = cols,
-                Key = isPrimary ? "primary" : conType == "u" ? "unique" : null
-            };
-        }).ToList();
-
-        var fkRows = await QueryRowsAsync(conn,
-            """
             SELECT con.conname AS name,
                    ns2.nspname AS ref_schema,
                    c2.relname AS ref_table,
@@ -188,7 +158,55 @@ public sealed class PostgresProvider : DbProviderBase
             JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = c2.oid AND a2.attnum = ord.att2
             WHERE con.contype = 'f' AND ns1.nspname = @schema AND c1.relname = @table
             ORDER BY con.conname, ord.n;
+
+            SELECT trigger_name AS name, action_timing AS timing, string_agg(event_manipulation, ', ') AS events
+            FROM information_schema.triggers
+            WHERE event_object_schema = @schema AND event_object_table = @table
+            GROUP BY trigger_name, action_timing
+            ORDER BY trigger_name;
             """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
+
+        var commentRows = sets.Count > 0 ? sets[0] : [];
+        var colRows = sets.Count > 1 ? sets[1] : [];
+        var idxRows = sets.Count > 2 ? sets[2] : [];
+        var fkRows = sets.Count > 3 ? sets[3] : [];
+        var trigRows = sets.Count > 4 ? sets[4] : [];
+
+        var tableComment = commentRows.FirstOrDefault()?.GetValueOrDefault("comment");
+
+        var columns = colRows.Select(r => new DetailColumn
+        {
+            Name = r.GetValueOrDefault("name") ?? "",
+            DataType = r.GetValueOrDefault("data_type") ?? "",
+            Nullable = r.GetValueOrDefault("nullable") == "true",
+            Generated = r["identity_kind"] is "a" or "d" || r["generated_kind"] is "s" or "v",
+            GenerationSql = r["identity_kind"] switch
+            {
+                "a" => "GENERATED ALWAYS AS IDENTITY",
+                "d" => "GENERATED BY DEFAULT AS IDENTITY",
+                _ when r["generated_kind"] is "s" or "v" =>
+                    $"GENERATED ALWAYS AS ({r["col_default"]}) {(r["generated_kind"] == "v" ? "VIRTUAL" : "STORED")}",
+                _ => null
+            },
+            Default = r["generated_kind"] is "s" or "v" ? null : r.GetValueOrDefault("col_default"),
+            PrimaryKey = r.GetValueOrDefault("primary_key") == "true",
+            Comment = r.GetValueOrDefault("comment")
+        }).ToList();
+
+        var indexes = idxRows.Select(r =>
+        {
+            var isPrimary = r.GetValueOrDefault("is_primary") == "true";
+            var isUnique = r.GetValueOrDefault("is_unique") == "true";
+            var conType = r.GetValueOrDefault("con_type");
+            var cols = System.Text.Json.JsonSerializer.Deserialize<List<string>>(r["cols"]!) ?? [];
+            return new DetailIndex
+            {
+                Name = r.GetValueOrDefault("name") ?? "",
+                Unique = isUnique,
+                Columns = cols,
+                Key = isPrimary ? "primary" : conType == "u" ? "unique" : null
+            };
+        }).ToList();
 
         var foreignKeys = fkRows
             .GroupBy(r => r.GetValueOrDefault("name") ?? "")
@@ -201,15 +219,6 @@ public sealed class PostgresProvider : DbProviderBase
                 RefTable = g.First().GetValueOrDefault("ref_table") ?? "",
                 RefColumns = g.Select(r => r.GetValueOrDefault("ref_col_name") ?? "").ToList()
             }).ToList();
-
-        var trigRows = await QueryRowsAsync(conn,
-            """
-            SELECT trigger_name AS name, action_timing AS timing, string_agg(event_manipulation, ', ') AS events
-            FROM information_schema.triggers
-            WHERE event_object_schema = @schema AND event_object_table = @table
-            GROUP BY trigger_name, action_timing
-            ORDER BY trigger_name;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
 
         var triggers = trigRows.Select(r => new TriggerMeta
         {
@@ -249,7 +258,7 @@ public sealed class PostgresProvider : DbProviderBase
 
     public override async Task<SchemaObjects> GetSchemaObjectsAsync(DbConnection conn, string schema, CancellationToken ct)
     {
-        var routineRows = await QueryRowsAsync(conn,
+        var sets = await QueryMultiResultRowsAsync(conn, null,
             """
             SELECT p.proname AS name,
                    CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END AS kind,
@@ -259,15 +268,15 @@ public sealed class PostgresProvider : DbProviderBase
             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
             WHERE n.nspname = @schema
             ORDER BY p.proname;
-            """, ct, ("@schema", schema)).ConfigureAwait(false);
 
-        var seqRows = await QueryRowsAsync(conn,
-            """
             SELECT sequence_name AS name, data_type
             FROM information_schema.sequences
             WHERE sequence_schema = @schema
             ORDER BY sequence_name;
             """, ct, ("@schema", schema)).ConfigureAwait(false);
+
+        var routineRows = sets.Count > 0 ? sets[0] : [];
+        var seqRows = sets.Count > 1 ? sets[1] : [];
 
         return new SchemaObjects
         {
@@ -288,19 +297,20 @@ public sealed class PostgresProvider : DbProviderBase
 
     public override async Task<string> GetTableDdlAsync(DbConnection conn, string schema, string table, CancellationToken ct)
     {
-        // Check if it's a view first
+        // Check if it's a view or materialized view first
         var viewDef = await QueryRowsAsync(conn,
-            "SELECT pg_catalog.pg_get_viewdef(c.oid, true) AS def FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = @schema AND c.relname = @table AND c.relkind IN ('v', 'm');",
+            "SELECT c.relkind::text AS kind, pg_catalog.pg_get_viewdef(c.oid, true) AS def FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = @schema AND c.relname = @table AND c.relkind IN ('v', 'm');",
             ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-        if (viewDef.FirstOrDefault()?.GetValueOrDefault("def") is string vdef && !string.IsNullOrWhiteSpace(vdef))
+        if (viewDef.FirstOrDefault() is { } vrow && vrow.GetValueOrDefault("def") is string vdef && !string.IsNullOrWhiteSpace(vdef))
         {
-            return $"CREATE OR REPLACE VIEW {SqlDialect.QualifyTable(schema, table, Driver)} AS\n{vdef}";
+            var create = vrow.GetValueOrDefault("kind") == "m" ? "CREATE MATERIALIZED VIEW" : "CREATE OR REPLACE VIEW";
+            return $"{create} {SqlDialect.QualifyTable(schema, table, Driver)} AS\n{vdef}";
         }
 
         var details = await GetTableDetailsAsync(conn, schema, table, ct).ConfigureAwait(false);
         var lines = details.Columns.Select(c =>
         {
-            var def = c.Default is not null ? $" DEFAULT {c.Default}" : "";
+            var def = c.GenerationSql != null ? $" {c.GenerationSql}" : c.Default is not null ? $" DEFAULT {c.Default}" : "";
             var nn = c.Nullable ? "" : " NOT NULL";
             return $"  {SqlDialect.QuoteIdent(c.Name, Driver)} {c.DataType}{def}{nn}";
         }).ToList();
@@ -364,10 +374,11 @@ public sealed class PostgresProvider : DbProviderBase
     {
         const int maxColumns = DefaultMaxCompletionColumns;
         const int maxFkRows = DefaultMaxCompletionFkRows;
-        var defaultSchema = await QueryScalarStringAsync(conn, "SELECT current_schema();", ct).ConfigureAwait(false) ?? "public";
 
-        var colRows = await QueryRowsAsync(conn,
+        var sets = await QueryMultiResultRowsAsync(conn, null,
             $"""
+            SELECT current_schema() AS def_schema;
+
             SELECT n.nspname AS schema_name,
                    c.relname AS table_name,
                    CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' ELSE 'table' END AS table_kind,
@@ -386,10 +397,31 @@ public sealed class PostgresProvider : DbProviderBase
               AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
               AND n.nspname NOT LIKE 'pg_temp_%'
               AND n.nspname NOT LIKE 'pg_toast_temp_%'
-            ORDER BY CASE WHEN n.nspname = @defSchema THEN 0 WHEN n.nspname = 'public' THEN 1 ELSE 2 END,
+            ORDER BY CASE WHEN n.nspname = COALESCE(current_schema(), 'public') THEN 0 WHEN n.nspname = 'public' THEN 1 ELSE 2 END,
                      n.nspname, c.relname, a.attnum
             LIMIT {maxColumns + 1};
-            """, ct, ("@defSchema", defaultSchema)).ConfigureAwait(false);
+
+            SELECT ns1.nspname AS schema_name, c1.relname AS table_name, con.conname AS fk_name,
+                   ns2.nspname AS ref_schema, c2.relname AS ref_table,
+                   a1.attname AS col_name, a2.attname AS ref_col_name, ord.n AS pos
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class c1 ON c1.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace ns1 ON ns1.oid = c1.relnamespace
+            JOIN pg_catalog.pg_class c2 ON c2.oid = con.confrelid
+            JOIN pg_catalog.pg_namespace ns2 ON ns2.oid = c2.relnamespace
+            JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS ord(att1, att2, n) ON true
+            JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = c1.oid AND a1.attnum = ord.att1
+            JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = c2.oid AND a2.attnum = ord.att2
+            WHERE con.contype = 'f'
+              AND ns1.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+            ORDER BY CASE WHEN ns1.nspname = COALESCE(current_schema(), 'public') THEN 0 WHEN ns1.nspname = 'public' THEN 1 ELSE 2 END,
+                     ns1.nspname, c1.relname, con.conname, ord.n
+            LIMIT {maxFkRows + 1};
+            """, ct).ConfigureAwait(false);
+
+        var defaultSchema = sets.Count > 0 ? sets[0].FirstOrDefault()?.GetValueOrDefault("def_schema") ?? "public" : "public";
+        var colRows = sets.Count > 1 ? sets[1] : [];
+        var fkRows = sets.Count > 2 ? sets[2] : [];
 
         bool truncated = TrimOverflowColumns(colRows, maxColumns, r => (r.GetValueOrDefault("schema_name") ?? "", r.GetValueOrDefault("table_name") ?? ""));
 
@@ -409,26 +441,6 @@ public sealed class PostgresProvider : DbProviderBase
                     HasDefault = r.GetValueOrDefault("has_default") == "true"
                 }).ToList()
             }).ToList();
-
-        var fkRows = await QueryRowsAsync(conn,
-            $"""
-            SELECT ns1.nspname AS schema_name, c1.relname AS table_name, con.conname AS fk_name,
-                   ns2.nspname AS ref_schema, c2.relname AS ref_table,
-                   a1.attname AS col_name, a2.attname AS ref_col_name, ord.n AS pos
-            FROM pg_catalog.pg_constraint con
-            JOIN pg_catalog.pg_class c1 ON c1.oid = con.conrelid
-            JOIN pg_catalog.pg_namespace ns1 ON ns1.oid = c1.relnamespace
-            JOIN pg_catalog.pg_class c2 ON c2.oid = con.confrelid
-            JOIN pg_catalog.pg_namespace ns2 ON ns2.oid = c2.relnamespace
-            JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS ord(att1, att2, n) ON true
-            JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = c1.oid AND a1.attnum = ord.att1
-            JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = c2.oid AND a2.attnum = ord.att2
-            WHERE con.contype = 'f'
-              AND ns1.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-            ORDER BY CASE WHEN ns1.nspname = @defSchema THEN 0 WHEN ns1.nspname = 'public' THEN 1 ELSE 2 END,
-                     ns1.nspname, c1.relname, con.conname, ord.n
-            LIMIT {maxFkRows + 1};
-            """, ct, ("@defSchema", defaultSchema)).ConfigureAwait(false);
 
         if (TrimOverflowForeignKeys(fkRows, maxFkRows, r => (r.GetValueOrDefault("schema_name") ?? "", r.GetValueOrDefault("table_name") ?? "", r.GetValueOrDefault("fk_name") ?? "")))
         {

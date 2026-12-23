@@ -45,16 +45,27 @@ public sealed class ManagedSession : IAsyncDisposable
 
     private string? _oracleDefault;
     private bool _mysqlSchemaSelected;
+    private bool _activeSchemaKnown;
+    private string? _activeSchema;
+
+    public void InvalidateActiveSchema()
+    {
+        _activeSchemaKnown = false;
+        _activeSchema = null;
+    }
 
     public async Task SelectSchemaAsync(string? schema, CancellationToken ct)
     {
         schema = string.IsNullOrWhiteSpace(schema) ? Source.Options?.DefaultSchema : schema;
         if (Provider.Driver == "postgres" && string.IsNullOrWhiteSpace(schema))
         {
+            if (_activeSchemaKnown && _activeSchema is null) return;
             using var reset = Connection.CreateCommand();
             reset.Transaction = ActiveTransaction;
             reset.CommandText = "RESET search_path";
             await reset.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            _activeSchema = null;
+            _activeSchemaKnown = true;
             return;
         }
         if (Provider.Driver == "oracle" && _oracleDefault == null)
@@ -65,6 +76,8 @@ public sealed class ManagedSession : IAsyncDisposable
             _oracleDefault = (await current.ExecuteScalarAsync(ct).ConfigureAwait(false))?.ToString();
             if (string.IsNullOrWhiteSpace(_oracleDefault))
                 throw new StructuredError("NO_DEFAULT_SCHEMA", "Cannot determine the initial Oracle schema.");
+            _activeSchema = _oracleDefault;
+            _activeSchemaKnown = true;
         }
         if (string.IsNullOrWhiteSpace(schema)) schema = Provider.Driver switch
         {
@@ -79,7 +92,13 @@ public sealed class ManagedSession : IAsyncDisposable
             return;
         }
         ValidateSchema(Source, schema);
+        if (_activeSchemaKnown && string.Equals(_activeSchema, schema, StringComparison.Ordinal))
+        {
+            return;
+        }
         await Provider.SetActiveSchemaAsync(Connection, ActiveTransaction, schema, ct).ConfigureAwait(false);
+        _activeSchema = schema;
+        _activeSchemaKnown = true;
         if (Provider.Driver == "mysql") _mysqlSchemaSelected = true;
     }
 
@@ -116,6 +135,20 @@ public sealed class ManagedSession : IAsyncDisposable
         Provider = provider;
         Connection = connection;
         TunnelLease = tunnelLease;
+        if (provider.Driver == "postgres")
+        {
+            _activeSchemaKnown = true;
+            _activeSchema = null;
+        }
+        else if (provider.Driver == "mysql")
+        {
+            var initialDb = ProfileStore.DatabaseOverride(targetId) ?? source.Database;
+            if (!string.IsNullOrWhiteSpace(initialDb))
+            {
+                _activeSchemaKnown = true;
+                _activeSchema = initialDb;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -208,6 +241,14 @@ public sealed class SessionManager : IAsyncDisposable
             .Select(s => s.TargetId)
             .Distinct(StringComparer.Ordinal)
             .ToList();
+    }
+
+    public bool IsConnected(string targetId)
+    {
+        return _sessions.TryGetValue(targetId, out var s)
+            && !s.Closing
+            && s.Connection.State == ConnectionState.Open
+            && _profiles.FindSource(s.TargetId) == s.Source;
     }
 
     public async Task<string> TestConnectionAsync(DataSourceProfile source, string? password, string? sshSecret, CancellationToken ct)
@@ -359,6 +400,7 @@ public sealed class SessionManager : IAsyncDisposable
                 try { await session.ActiveTransaction.RollbackAsync(ct).ConfigureAwait(false); } catch { }
                 await session.ActiveTransaction.DisposeAsync().ConfigureAwait(false);
                 session.ActiveTransaction = null;
+                session.InvalidateActiveSchema();
             }
             session.ManualCommit = manual;
             session.ModeChosen = true;
@@ -384,7 +426,11 @@ public sealed class SessionManager : IAsyncDisposable
             try
             {
                 if (commit) await session.ActiveTransaction.CommitAsync(ct).ConfigureAwait(false);
-                else await session.ActiveTransaction.RollbackAsync(ct).ConfigureAwait(false);
+                else
+                {
+                    await session.ActiveTransaction.RollbackAsync(ct).ConfigureAwait(false);
+                    session.InvalidateActiveSchema();
+                }
             }
             finally
             {
@@ -439,6 +485,10 @@ public sealed class SessionManager : IAsyncDisposable
 
                     try
                     {
+                        if (MayChangeSessionSchema(session.Provider.Driver, stmt.Text))
+                        {
+                            session.InvalidateActiveSchema();
+                        }
                         var payload = await session.Provider.ExecuteStatementAsync(
                             session.Connection,
                             session.ActiveTransaction,
@@ -471,6 +521,7 @@ public sealed class SessionManager : IAsyncDisposable
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested)
                     {
+                        session.InvalidateActiveSchema();
                         var error = StructuredError.Sanitize(ex.Message);
                         remainingBytes -= 6L * error.Length;
                         if (remainingBytes < 0) error += " Batch response limit reached. Remaining statements skipped.";
@@ -540,6 +591,43 @@ public sealed class SessionManager : IAsyncDisposable
             tunnel.Lease.Dispose();
             throw;
         }
+    }
+
+    private static bool MayChangeSessionSchema(string driver, string sql)
+    {
+        if (driver is not ("mysql" or "postgres" or "oracle")) return false;
+        var span = sql.AsSpan().TrimStart();
+        while (span.Length >= 2)
+        {
+            if (span[0] == '-' && span[1] == '-')
+            {
+                var nl = span.IndexOf('\n');
+                span = nl >= 0 ? span[(nl + 1)..].TrimStart() : ReadOnlySpan<char>.Empty;
+                continue;
+            }
+            if (span[0] == '/' && span[1] == '*')
+            {
+                var end = span.IndexOf("*/", StringComparison.Ordinal);
+                span = end >= 0 ? span[(end + 2)..].TrimStart() : ReadOnlySpan<char>.Empty;
+                continue;
+            }
+            break;
+        }
+        if (span.IsEmpty) return false;
+        return driver switch
+        {
+            "mysql" => StartsWithKeyword(span, "USE") || StartsWithKeyword(span, "CALL"),
+            "postgres" => StartsWithKeyword(span, "SET") || StartsWithKeyword(span, "RESET") || StartsWithKeyword(span, "DISCARD") || StartsWithKeyword(span, "CALL") || StartsWithKeyword(span, "DO"),
+            "oracle" => StartsWithKeyword(span, "ALTER") || StartsWithKeyword(span, "BEGIN") || StartsWithKeyword(span, "CALL") || StartsWithKeyword(span, "DECLARE"),
+            _ => false
+        };
+    }
+
+    private static bool StartsWithKeyword(ReadOnlySpan<char> span, string keyword)
+    {
+        if (span.Length < keyword.Length) return false;
+        if (!span[..keyword.Length].Equals(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase)) return false;
+        return span.Length == keyword.Length || !char.IsLetterOrDigit(span[keyword.Length]) && span[keyword.Length] != '_';
     }
 
     private static string SessionKey(string targetId, string? console)

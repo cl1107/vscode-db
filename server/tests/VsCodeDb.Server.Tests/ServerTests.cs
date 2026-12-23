@@ -117,6 +117,16 @@ public sealed class SqlSplitterTests
     }
 
     [Fact]
+    public void OracleLegacyPagingSortsBeforeLimitingAndHidesTheRowNumber()
+    {
+        var sql = SqlDialect.BuildPagedSelect("oracle", "APP", "T", "X > 0", [("X", true)], 50, 50, ["X", "DB_RN"]);
+        Assert.StartsWith("SELECT \"X\", \"DB_RN\" FROM (SELECT q.*, ROWNUM DB_RN_", sql);
+        Assert.Contains("WHERE X > 0 ORDER BY \"X\" DESC) q WHERE ROWNUM <= 101", sql);
+        Assert.EndsWith("WHERE DB_RN_ > 50", sql);
+        Assert.Contains("OFFSET 50 ROWS", SqlDialect.BuildPagedSelect("oracle", "APP", "T", null, [], 50, 50));
+    }
+
+    [Fact]
     public void OracleBuildDataSourceSupportsSidServiceAliasAndDescriptor()
     {
         Assert.Equal(
@@ -189,6 +199,7 @@ public sealed class SqliteEngineTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         await _sessions.DisposeAsync();
+        _profiles.Dispose();
         _tunnels.Dispose();
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
@@ -620,5 +631,85 @@ public sealed class SqliteEngineTests : IAsyncLifetime
         Assert.True(crossSchema.Truncated);
         Assert.Equal(3, crossSchema.Tables.Count);
         Assert.All(crossSchema.Tables, t => Assert.Equal("main", t.Schema));
+    }
+
+    [Fact]
+    public async Task FastPathRpcSupportsSingleShotExecuteOnlyIfConnectedCompletionAndDefaultPkSort()
+    {
+        var src = new DataSourceProfile { Id = "fast", Name = "Fast", Driver = "sqlite", File = _dbFile, ReadOnly = false };
+        _profiles.SaveSources([src]);
+        var rpc = new RpcDispatcher(_profiles, _secrets, _providers, _tunnels, _sessions, _agent);
+
+        // onlyIfConnected returns null without opening a session
+        var coldCompletion = await rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+        {
+            cmd = "db_completion", args = new { id = "fast", onlyIfConnected = true }
+        }), default);
+        Assert.Null(coldCompletion);
+        Assert.False(_sessions.IsConnected("fast"));
+
+        await _sessions.ConnectAsync("fast", default);
+
+        // Single-shot db_execute with raw text/from/to splits and executes in one RPC
+        var setup = await rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+        {
+            cmd = "db_execute",
+            args = new
+            {
+                id = "fast",
+                text = "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES (3, 'c'), (1, 'a'), (2, 'b');",
+                from = 0,
+                to = 115,
+                maxRows = 10,
+                perBatchBudget = true
+            }
+        }), default);
+        var outcomes = Assert.IsType<List<ExecutionOutcome>>(setup);
+        Assert.Equal(2, outcomes.Count);
+        Assert.All(outcomes, o => Assert.Null(o.Error));
+
+        // defaultPrimaryKeySort returns rows sorted by primary key in a single db_table_page RPC
+        var pageObj = await rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+        {
+            cmd = "db_table_page",
+            args = new { id = "fast", schema = "main", table = "items", offset = 0, limit = 10, defaultPrimaryKeySort = true }
+        }), default);
+        var page = Assert.IsType<TablePageResult>(pageObj);
+        Assert.Equal(["1", "2", "3"], page.Result.Rows!.Select(r => r[0] ?? "").ToArray());
+
+        // onlyIfConnected returns completion model when connected
+        var warmCompletion = await rpc.HandleAsync("invoke", JsonSerializer.SerializeToElement(new
+        {
+            cmd = "db_completion", args = new { id = "fast", onlyIfConnected = true }
+        }), default);
+        Assert.NotNull(warmCompletion);
+    }
+
+    [Fact]
+    public void ProfileStoreDetectsExternalEditsAndFlushesAsyncHistoryOnDispose()
+    {
+        var storeDir = Path.Combine(_tempDir, "cache-store");
+        using (var store = new ProfileStore(storeDir))
+        {
+            var s1 = new DataSourceProfile { Id = "a", Name = "First", Driver = "sqlite", File = _dbFile };
+            store.SaveSources([s1]);
+            Assert.Equal("First", store.FindSource("a")?.Name);
+
+            // Simulate another window updating data-sources.json externally
+            var s2 = s1 with { Name = "UpdatedByOtherWindow" };
+            var json = JsonSerializer.Serialize(new[] { s2 }, JsonRpcTransport.JsonOptions);
+            File.WriteAllText(Path.Combine(storeDir, "data-sources.json"), json);
+            Assert.Equal("UpdatedByOtherWindow", store.FindSource("a")?.Name);
+
+            store.AppendHistory("a", ["SELECT 1", "SELECT 2"]);
+            Assert.Equal(2, store.GetHistory("a").Count);
+        }
+
+        // Reopen store after Dispose to ensure background history was flushed cleanly
+        using var reopened = new ProfileStore(storeDir);
+        var persisted = reopened.GetHistory("a");
+        Assert.Equal(2, persisted.Count);
+        Assert.Equal("SELECT 2", persisted[0].Text);
+        Assert.Equal("SELECT 1", persisted[1].Text);
     }
 }

@@ -5,8 +5,17 @@ using MySqlConnector;
 using VsCodeDb.Server.Protocol;
 using VsCodeDb.Server.Sql;
 
-public sealed class MySqlProvider : DbProviderBase
+public sealed class MySqlProvider : DbProviderBase, IDiagramProvider
 {
+    // Initialize connector settings while loading profiles. No sockets are opened.
+    private static readonly Lazy<bool> Initialized = new(() =>
+    {
+        using var connection = new MySqlConnection(new MySqlConnectionStringBuilder { Pooling = false }.ConnectionString);
+        return true;
+    });
+
+    public static void PrepareDriver() => _ = Initialized.Value;
+
     public override string Driver => "mysql";
     public override bool SupportsEnforcedReadOnly => true;
 
@@ -84,39 +93,99 @@ public sealed class MySqlProvider : DbProviderBase
 
     protected override async Task<TableDetails> ReadDetailsAsync(DbConnection conn, DbTransaction? tx, string schema, string table, CancellationToken ct)
     {
-        var tblRows = await QueryRowsAsync(conn, tx,
-            "SELECT TABLE_COMMENT, ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table;",
-            ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-        var comment = tblRows.FirstOrDefault()?.GetValueOrDefault("TABLE_COMMENT");
-        if (string.IsNullOrEmpty(comment)) comment = null;
-
-        var colRows = await QueryRowsAsync(conn, tx,
+        var sets = await QueryMultiResultRowsAsync(conn, tx,
             """
+            SELECT TABLE_COMMENT, ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table;
             SELECT COLUMN_NAME AS name, COLUMN_TYPE AS data_type, IS_NULLABLE AS nullable,
                    COLUMN_DEFAULT AS col_default, EXTRA AS extra, COLUMN_COMMENT AS col_comment
             FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table
             ORDER BY ORDINAL_POSITION;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-
-        var columns = colRows.Select(r => new DetailColumn
-        {
-            Name = r.GetValueOrDefault("name") ?? "",
-            DataType = r.GetValueOrDefault("data_type") ?? "",
-            Nullable = string.Equals(r.GetValueOrDefault("nullable"), "YES", StringComparison.OrdinalIgnoreCase),
-            Default = r.GetValueOrDefault("col_default"),
-            Generated = r.GetValueOrDefault("extra")?.Contains(" GENERATED", StringComparison.OrdinalIgnoreCase) == true,
-            Comment = string.IsNullOrEmpty(r.GetValueOrDefault("col_comment")) ? null : r["col_comment"]
-        }).ToList();
-
-        var idxRows = await QueryRowsAsync(conn, tx,
-            """
             SELECT INDEX_NAME AS name, NON_UNIQUE AS non_unique, COLUMN_NAME AS col_name, SEQ_IN_INDEX AS seq,
                    CASE WHEN SUB_PART IS NULL THEN 0 ELSE 1 END AS has_prefix
             FROM information_schema.STATISTICS
             WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table
             ORDER BY INDEX_NAME, SEQ_IN_INDEX;
+            SELECT CONSTRAINT_NAME AS name, COLUMN_NAME AS col_name,
+                   REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table,
+                   REFERENCED_COLUMN_NAME AS ref_col, ORDINAL_POSITION AS pos
+            FROM information_schema.KEY_COLUMN_USAGE
+            WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table AND REFERENCED_TABLE_NAME IS NOT NULL
+            ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION;
+            SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS events
+            FROM information_schema.TRIGGERS
+            WHERE EVENT_OBJECT_SCHEMA = @schema AND EVENT_OBJECT_TABLE = @table
+            ORDER BY TRIGGER_NAME;
             """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
+
+        var tblRows = sets.Count > 0 ? sets[0] : [];
+        var colRows = sets.Count > 1 ? sets[1] : [];
+        var idxRows = sets.Count > 2 ? sets[2] : [];
+        var fkRows = sets.Count > 3 ? sets[3] : [];
+        var trigRows = sets.Count > 4 ? sets[4] : [];
+
+        return BuildDetails(schema, table, tblRows, colRows, idxRows, fkRows, trigRows);
+    }
+
+    public async Task<List<TableDetails>> GetDiagramAsync(DbConnection conn, string schema, List<string> tables, CancellationToken ct)
+    {
+        var names = string.Join(", ", tables.Select((_, i) => $"@t{i}"));
+        var parameters = new (string, object?)[tables.Count + 1];
+        parameters[0] = ("@schema", schema);
+        for (var i = 0; i < tables.Count; i++) parameters[i + 1] = ($"@t{i}", tables[i]);
+
+        var sets = await QueryMultiResultRowsAsync(conn, null,
+            $"""
+            SELECT TABLE_NAME, COLUMN_NAME AS name, COLUMN_TYPE AS data_type, IS_NULLABLE AS nullable
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = @schema AND TABLE_NAME IN ({names})
+            ORDER BY TABLE_NAME, ORDINAL_POSITION;
+            SELECT TABLE_NAME, INDEX_NAME AS name, NON_UNIQUE AS non_unique, COLUMN_NAME AS col_name,
+                   CASE WHEN SUB_PART IS NULL THEN 0 ELSE 1 END AS has_prefix
+            FROM information_schema.STATISTICS
+            WHERE TABLE_SCHEMA = @schema AND TABLE_NAME IN ({names})
+            ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX;
+            SELECT TABLE_NAME, CONSTRAINT_NAME AS name, COLUMN_NAME AS col_name,
+                   REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table,
+                   REFERENCED_COLUMN_NAME AS ref_col
+            FROM information_schema.KEY_COLUMN_USAGE
+            WHERE TABLE_SCHEMA = @schema AND TABLE_NAME IN ({names}) AND REFERENCED_TABLE_NAME IS NOT NULL
+            ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION;
+            """, ct, parameters).ConfigureAwait(false);
+
+        static string TableName(Dictionary<string, string?> row) => row["TABLE_NAME"]!;
+        var columns = sets[0].ToLookup(TableName);
+        var indexes = sets[1].ToLookup(TableName);
+        var references = sets[2].ToLookup(TableName);
+        return tables.Select(table => BuildDetails(schema, table, [], columns[table],
+            indexes[table], references[table], [])).ToList();
+    }
+
+    private static TableDetails BuildDetails(string schema, string table,
+        List<Dictionary<string, string?>> tblRows, IEnumerable<Dictionary<string, string?>> colRows,
+        IEnumerable<Dictionary<string, string?>> idxRows, IEnumerable<Dictionary<string, string?>> fkRows,
+        IEnumerable<Dictionary<string, string?>> trigRows)
+    {
+        var comment = tblRows.FirstOrDefault()?.GetValueOrDefault("TABLE_COMMENT");
+        if (string.IsNullOrEmpty(comment)) comment = null;
+
+        var columns = colRows.Select(r =>
+        {
+            var extra = r.GetValueOrDefault("extra") ?? "";
+            return new DetailColumn
+            {
+                Name = r.GetValueOrDefault("name") ?? "",
+                DataType = r.GetValueOrDefault("data_type") ?? "",
+                Nullable = string.Equals(r.GetValueOrDefault("nullable"), "YES", StringComparison.OrdinalIgnoreCase),
+                Default = r.GetValueOrDefault("col_default"),
+                AutoIncrement = extra.Contains("auto_increment", StringComparison.OrdinalIgnoreCase) ? true : null,
+                Generated = extra.Contains(" GENERATED", StringComparison.OrdinalIgnoreCase)
+                    || extra.Equals("VIRTUAL", StringComparison.OrdinalIgnoreCase)
+                    || extra.Equals("PERSISTENT", StringComparison.OrdinalIgnoreCase)
+                    || extra.Equals("STORED", StringComparison.OrdinalIgnoreCase),
+                Comment = string.IsNullOrEmpty(r.GetValueOrDefault("col_comment")) ? null : r["col_comment"]
+            };
+        }).ToList();
 
         var indexes = idxRows
             .GroupBy(r => r.GetValueOrDefault("name") ?? "")
@@ -134,16 +203,6 @@ public sealed class MySqlProvider : DbProviderBase
                 };
             }).ToList();
 
-        var fkRows = await QueryRowsAsync(conn, tx,
-            """
-            SELECT CONSTRAINT_NAME AS name, COLUMN_NAME AS col_name,
-                   REFERENCED_TABLE_SCHEMA AS ref_schema, REFERENCED_TABLE_NAME AS ref_table,
-                   REFERENCED_COLUMN_NAME AS ref_col, ORDINAL_POSITION AS pos
-            FROM information_schema.KEY_COLUMN_USAGE
-            WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table AND REFERENCED_TABLE_NAME IS NOT NULL
-            ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
-
         var foreignKeys = fkRows
             .GroupBy(r => r.GetValueOrDefault("name") ?? "")
             .Select(g => new ForeignKeyMeta
@@ -155,14 +214,6 @@ public sealed class MySqlProvider : DbProviderBase
                 RefTable = g.First().GetValueOrDefault("ref_table") ?? "",
                 RefColumns = g.Select(r => r.GetValueOrDefault("ref_col") ?? "").ToList()
             }).ToList();
-
-        var trigRows = await QueryRowsAsync(conn, tx,
-            """
-            SELECT TRIGGER_NAME AS name, ACTION_TIMING AS timing, EVENT_MANIPULATION AS events
-            FROM information_schema.TRIGGERS
-            WHERE EVENT_OBJECT_SCHEMA = @schema AND EVENT_OBJECT_TABLE = @table
-            ORDER BY TRIGGER_NAME;
-            """, ct, ("@schema", schema), ("@table", table)).ConfigureAwait(false);
 
         var triggers = trigRows.Select(r => new TriggerMeta
         {
@@ -266,20 +317,33 @@ public sealed class MySqlProvider : DbProviderBase
     {
         const int maxColumns = DefaultMaxCompletionColumns;
         const int maxFkRows = DefaultMaxCompletionFkRows;
-        var defaultSchema = await QueryScalarStringAsync(conn, "SELECT DATABASE();", ct).ConfigureAwait(false) ?? source.Database ?? "";
+        var fallbackSchema = source.Database ?? "";
 
-        var colRows = await QueryRowsAsync(conn,
+        var sets = await QueryMultiResultRowsAsync(conn, null,
             $"""
+            SELECT DATABASE() AS db_name;
             SELECT c.TABLE_SCHEMA, c.TABLE_NAME,
                    CASE t.TABLE_TYPE WHEN 'VIEW' THEN 'view' ELSE 'table' END AS TABLE_KIND,
                    c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, c.COLUMN_DEFAULT
             FROM information_schema.COLUMNS c
             JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
             WHERE c.TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
-            ORDER BY CASE WHEN c.TABLE_SCHEMA = @defSchema THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN c.TABLE_SCHEMA = COALESCE(DATABASE(), @defSchema) THEN 0 ELSE 1 END,
                      c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
             LIMIT {maxColumns + 1};
-            """, ct, ("@defSchema", defaultSchema)).ConfigureAwait(false);
+            SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME,
+                   REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+            FROM information_schema.KEY_COLUMN_USAGE
+            WHERE REFERENCED_TABLE_NAME IS NOT NULL
+              AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+            ORDER BY CASE WHEN TABLE_SCHEMA = COALESCE(DATABASE(), @defSchema) THEN 0 ELSE 1 END,
+                     TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
+            LIMIT {maxFkRows + 1};
+            """, ct, ("@defSchema", fallbackSchema)).ConfigureAwait(false);
+
+        var defaultSchema = sets.Count > 0 ? sets[0].FirstOrDefault()?.GetValueOrDefault("db_name") ?? fallbackSchema : fallbackSchema;
+        var colRows = sets.Count > 1 ? sets[1] : [];
+        var fkRows = sets.Count > 2 ? sets[2] : [];
 
         bool truncated = TrimOverflowColumns(colRows, maxColumns, r => (r.GetValueOrDefault("TABLE_SCHEMA") ?? "", r.GetValueOrDefault("TABLE_NAME") ?? ""));
 
@@ -299,18 +363,6 @@ public sealed class MySqlProvider : DbProviderBase
                     HasDefault = r.GetValueOrDefault("COLUMN_DEFAULT") is not null
                 }).ToList()
             }).ToList();
-
-        var fkRows = await QueryRowsAsync(conn,
-            $"""
-            SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME,
-                   REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
-            FROM information_schema.KEY_COLUMN_USAGE
-            WHERE REFERENCED_TABLE_NAME IS NOT NULL
-              AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
-            ORDER BY CASE WHEN TABLE_SCHEMA = @defSchema THEN 0 ELSE 1 END,
-                     TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
-            LIMIT {maxFkRows + 1};
-            """, ct, ("@defSchema", defaultSchema)).ConfigureAwait(false);
 
         if (TrimOverflowForeignKeys(fkRows, maxFkRows, r => (r.GetValueOrDefault("TABLE_SCHEMA") ?? "", r.GetValueOrDefault("TABLE_NAME") ?? "", r.GetValueOrDefault("CONSTRAINT_NAME") ?? "")))
         {

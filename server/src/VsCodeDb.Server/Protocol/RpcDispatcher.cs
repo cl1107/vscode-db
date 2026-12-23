@@ -71,7 +71,7 @@ public sealed class RpcDispatcher
             ? argsEl
             : EmptyObject;
 
-        if (cmd == "cancel_request")
+        if (cmd is "cancel_request" or "db_sources" or "db_source_folders" or "db_connected" or "db_statements" or "db_history")
             return await DispatchCommandAsync(cmd, args, ct).ConfigureAwait(false);
 
         var request = OptLong(args, "request");
@@ -90,13 +90,18 @@ public sealed class RpcDispatcher
         switch (cmd)
         {
             case "db_sources":
-                return _profiles.GetSources();
+            {
+                var sources = _profiles.GetSources();
+                if (sources.Any(s => s.Driver == "mysql")) MySqlProvider.PrepareDriver();
+                return sources;
+            }
 
             case "db_change_source":
             {
                 var id = RequireString(args, "id");
                 var expected = Deserialize<DataSourceProfile>(GetProp(args, "expected"));
                 var next = Deserialize<DataSourceProfile>(GetProp(args, "source"));
+                if (next?.Driver == "mysql") MySqlProvider.PrepareDriver();
                 _profiles.ChangeSource(id, expected, next);
                 _secrets.Clear(id);
                 return new { ok = true };
@@ -192,6 +197,18 @@ public sealed class RpcDispatcher
                     session => session.Provider.GetTablesAsync(session.Connection, schema, ct), ct).ConfigureAwait(false);
             }
 
+            case "db_diagram":
+            {
+                var id = RequireString(args, "id");
+                var schema = RequireString(args, "schema");
+                var tables = Deserialize<List<string>>(GetProp(args, "tables"));
+                if (tables is not { Count: >= 1 and <= 50 } || tables.Any(string.IsNullOrWhiteSpace))
+                    throw new StructuredError("INVALID_PARAMS", "Select 1 to 50 tables.");
+                return await _sessions.ReadCatalogAsync(id, session => session.Provider is IDiagramProvider provider
+                    ? provider.GetDiagramAsync(session.Connection, schema, tables, ct)
+                    : throw new StructuredError("UNSUPPORTED", "Batch diagram metadata is unavailable for this driver."), ct).ConfigureAwait(false);
+            }
+
             case "db_table_details":
             {
                 var id = RequireString(args, "id");
@@ -240,6 +257,8 @@ public sealed class RpcDispatcher
             case "db_completion":
             {
                 var id = RequireString(args, "id");
+                if (OptBool(args, "onlyIfConnected") == true && !_sessions.IsConnected(id))
+                    return null;
                 return await _sessions.ReadCatalogAsync(id,
                     session => session.Provider.GetCompletionModelAsync(session.Connection, session.Source, ct), ct).ConfigureAwait(false);
             }
@@ -257,8 +276,34 @@ public sealed class RpcDispatcher
             case "db_execute":
             {
                 var id = RequireString(args, "id");
-                var statements = Deserialize<List<StatementSlice>>(GetProp(args, "statements")) ?? [];
+                List<StatementSlice> statements;
+                if (args.TryGetProperty("statements", out var stmtsEl) && stmtsEl.ValueKind == JsonValueKind.Array)
+                {
+                    statements = Deserialize<List<StatementSlice>>(stmtsEl) ?? [];
+                }
+                else
+                {
+                    var text = RequireString(args, "text");
+                    if (text.Length > 2_000_000)
+                        throw new StructuredError("BATCH_TOO_LARGE", "This SQL editor is too large (maximum 2 million characters).");
+                    var from = OptInt(args, "from") ?? 0;
+                    var to = OptInt(args, "to") ?? text.Length;
+                    var driver = _profiles.FindSource(id)?.Driver ?? OptString(args, "driver") ?? "sqlite";
+                    statements = SqlSplitter.Split(text, driver, from, to);
+                    var maxStatements = Math.Clamp(OptInt(args, "maxStatements") ?? 500, 1, 5000);
+                    if (statements.Count > maxStatements)
+                        throw new StructuredError("BATCH_TOO_LARGE", $"Selected {statements.Count} statements (limit is {maxStatements}). Increase vscode-db.maxStatements or run in smaller batches.");
+                    if (statements.Count == 0)
+                        return new List<ExecutionOutcome>();
+                }
                 var maxRows = OptInt(args, "maxRows") ?? 200;
+                if (OptBool(args, "perBatchBudget") == true && statements.Count > 0)
+                {
+                    var captureRows = OptInt(args, "captureRows");
+                    maxRows = captureRows.HasValue
+                        ? Math.Max(1, Math.Min(5000, Math.Min(Math.Max(1, captureRows.Value), 5000 / statements.Count)))
+                        : Math.Max(1, Math.Min(500, Math.Min(Math.Max(1, maxRows), 1000 / statements.Count)));
+                }
                 var cellLimit = OptInt(args, "cellLimit") ?? 32768;
                 var schema = OptString(args, "schema");
                 var console = OptString(args, "console");
@@ -356,6 +401,7 @@ public sealed class RpcDispatcher
                 var offset = OptInt(args, "offset") ?? 0;
                 var limit = OptInt(args, "limit") ?? 50;
                 var filter = OptString(args, "filter");
+                var defaultPkSort = OptBool(args, "defaultPrimaryKeySort") ?? false;
                 var sort = args.TryGetProperty("sort", out var sortEl) && sortEl.ValueKind == JsonValueKind.Array
                     ? Deserialize<List<SortSpec>>(sortEl) ?? []
                     : [];
@@ -364,7 +410,7 @@ public sealed class RpcDispatcher
                 {
                     // Filter expressions contain user SQL. Apply the same policy as the editor.
                     if (!string.IsNullOrWhiteSpace(filter)) session.CheckGuiSql();
-                    return session.Provider.GetTablePageAsync(session.Connection, schema, table, offset, limit, sort, filter, ct);
+                    return session.Provider.GetTablePageAsync(session.Connection, schema, table, offset, limit, sort, filter, ct, defaultPkSort);
                 }, ct).ConfigureAwait(false);
             }
 

@@ -25,9 +25,12 @@ function publish() {
   const folder = `bin/v${serverVersion}/${platform.folder}-${architectures[arch]}`;
   const binary = `${folder}/vscode-db-server${platform.extension}`;
   const path = join(root, binary);
+  // The VSIX already compresses the executable. Avoid inflating assemblies on first use.
+  const precompile = rid === 'osx-arm64' && rid === nativeRid;
   run(dotnet, 'publish', 'server/src/VsCodeDb.Server/VsCodeDb.Server.csproj',
     '-c', 'Release', '-r', rid, '--self-contained', 'true', '-p:PublishSingleFile=true',
-    '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:EnableCompressionInSingleFile=true',
+    '-p:IncludeNativeLibrariesForSelfExtract=true', `-p:EnableCompressionInSingleFile=${!precompile}`,
+    `-p:PublishReadyToRun=${precompile}`,
     '-p:DebugType=none', '-o', folder);
   if (!statSync(path).isFile()) throw new Error(`Missing server: ${path}`);
   if (!platform.extension) chmodSync(path, 0o755);

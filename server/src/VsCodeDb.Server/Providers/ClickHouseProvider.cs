@@ -107,7 +107,7 @@ public sealed class ClickHouseProvider : DbProviderBase
         if (string.IsNullOrEmpty(comment)) comment = null;
 
         var colRows = await QueryRowsAsync(conn,
-            $"SELECT name, type, default_expression, is_in_primary_key, comment FROM system.columns WHERE database = {sLit} AND table = {tLit} ORDER BY position",
+            $"SELECT name, type, default_expression, default_kind, is_in_primary_key, is_in_partition_key, is_in_sorting_key, comment FROM system.columns WHERE database = {sLit} AND table = {tLit} ORDER BY position",
             ct).ConfigureAwait(false);
 
         var columns = colRows.Select(r =>
@@ -120,6 +120,9 @@ public sealed class ClickHouseProvider : DbProviderBase
                 Name = r.GetValueOrDefault("name") ?? "",
                 DataType = type,
                 Nullable = type.StartsWith("Nullable(", StringComparison.OrdinalIgnoreCase),
+                Generated = r.GetValueOrDefault("default_kind") is "ALIAS" or "MATERIALIZED" or "EPHEMERAL",
+                MutationKey = r.GetValueOrDefault("is_in_partition_key") is "1" or "true" ||
+                              r.GetValueOrDefault("is_in_sorting_key") is "1" or "true",
                 Default = string.IsNullOrEmpty(def) ? null : def,
                 PrimaryKey = r.GetValueOrDefault("is_in_primary_key") is "1" or "true",
                 Comment = string.IsNullOrEmpty(colComment) ? null : colComment
