@@ -40,7 +40,7 @@ export function positionOf(haystack:string,needle:string,driver:Driver):string {
 /** `SELECT … LIMIT n` in each dialect. */
 export function selectLimited(driver:Driver,target:string,columns:string,limit:number):string {
   const n=Math.max(1,Math.floor(limit));
-  if(driver==='oracle')return `SELECT ${columns} FROM ${target} FETCH FIRST ${n} ROWS ONLY`;
+  if(driver==='oracle')return `SELECT ${columns} FROM ${target} WHERE ROWNUM <= ${n}`;
   if(driver==='sqlServer')return `SELECT TOP ${n} ${columns} FROM ${target}`;
   return `SELECT ${columns} FROM ${target} LIMIT ${n}`;
 }

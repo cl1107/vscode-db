@@ -12,31 +12,44 @@ export function generateTableScript(
   columns:DetailColumn[]
 ):string {
   const target=qualifiedName(driver,schema,table);
-  const names=columns.map(c=>quoteIdent(c.name,driver));
-  const pks=columns.filter(c=>c.primaryKey);
-  const keyCols=pks.length?pks:columns.slice(0,1);
-  const whereClause=keyCols.length
-    ?keyCols.map(c=>`${quoteIdent(c.name,driver)} = :${c.name}`).join(' AND ')
-    :'1 = 0';
+  const quote=(c:DetailColumn)=>quoteIdent(c.name,driver);
+  if(kind==='select')return selectLimited(driver,target,columns.map(quote).join(', ')||'*',200)+';\n';
 
-  if(kind==='select'){
-    const cols=names.length?names.join(', '):'*';
-    return selectLimited(driver,target,cols,200)+';\n';
-  }
+  // The parameter tokenizer accepts bare words only. Reserve existing names
+  // before assigning aliases so a quoted column never borrows another value.
+  const valid=(name:string)=>/^[a-zA-Z_][a-zA-Z_0-9]*$/.test(name);
+  const used=new Set(columns.map(c=>c.name).filter(valid).map(n=>n.toLowerCase()));
+  const params=new Map(columns.map((c,i)=>{
+    let name=c.name;
+    if(!valid(name)){
+      name='p'+(i+1);
+      while(used.has(name.toLowerCase()))name+='_';
+      used.add(name.toLowerCase());
+    }
+    return [c,':'+name];
+  }));
+  const assign=(c:DetailColumn)=>`${quote(c)} = ${params.get(c)}`;
   if(kind==='insert'){
-    const insertCols=columns.filter(c=>!(c.primaryKey&&c.default));
-    const chosen=insertCols.length?insertCols:columns;
-    const cols=chosen.map(c=>quoteIdent(c.name,driver)).join(', ');
-    const vals=chosen.map(c=>`:${c.name}`).join(', ');
-    return `INSERT INTO ${target} (${cols})\nVALUES (${vals});\n`;
+    const chosen=columns.filter(c=>!c.generated&&!c.autoIncrement&&!(c.primaryKey&&c.default));
+    if(!chosen.length){
+      if(!columns.length)throw new Error('No column metadata available for INSERT.');
+      if(driver==='mysql')return `INSERT INTO ${target} () VALUES ();\n`;
+      if(driver==='oracle'||driver==='clickhouse')throw new Error('No writable columns available for INSERT.');
+      return `INSERT INTO ${target} DEFAULT VALUES;\n`;
+    }
+    return `INSERT INTO ${target} (${chosen.map(quote).join(', ')})\nVALUES (${chosen.map(c=>params.get(c)).join(', ')});\n`;
   }
+  const keys=columns.filter(c=>c.primaryKey);
+  const where=keys.length?keys.map(assign).join(' AND '):'1 = 0';
   if(kind==='update'){
-    const nonPk=columns.filter(c=>!c.primaryKey);
-    const chosen=nonPk.length?nonPk:columns;
-    const sets=chosen.map(c=>`  ${quoteIdent(c.name,driver)} = :${c.name}`).join(',\n');
-    return `UPDATE ${target}\nSET\n${sets}\nWHERE ${whereClause};\n`;
+    const chosen=columns.filter(c=>!c.primaryKey&&!c.generated&&!c.autoIncrement&&!c.mutationKey);
+    if(!chosen.length)throw new Error('No writable non-key columns available for UPDATE.');
+    const sets=chosen.map(c=>'  '+assign(c)).join(',\n');
+    const verb=driver==='clickhouse'?`ALTER TABLE ${target} UPDATE`:`UPDATE ${target}\nSET`;
+    return `${verb}\n${sets}\nWHERE ${where};\n`;
   }
-  return `DELETE FROM ${target}\nWHERE ${whereClause};\n`;
+  const verb=driver==='clickhouse'?`ALTER TABLE ${target} DELETE`:`DELETE FROM ${target}`;
+  return `${verb}\nWHERE ${where};\n`;
 }
 
 /** Dialect-aware TRUNCATE statement (SQLite uses DELETE FROM). */

@@ -61,7 +61,7 @@ test('dialect helpers quote identifiers and build limits for all 6 supported dri
   assert.equal(dialect.quoteIdent('my_table','clickhouse'),'`my_table`');
   assert.equal(dialect.quoteIdent('my_table','sqlServer'),'[my_table]');
   assert.equal(dialect.quoteIdent('my_table','postgres'),'"my_table"');
-  assert.equal(dialect.selectLimited('oracle','"T"','*',50),'SELECT * FROM "T" FETCH FIRST 50 ROWS ONLY');
+  assert.equal(dialect.selectLimited('oracle','"T"','*',50),'SELECT * FROM "T" WHERE ROWNUM <= 50');
   assert.equal(dialect.selectLimited('sqlServer','[T]','*',50),'SELECT TOP 50 * FROM [T]');
   assert.equal(dialect.selectLimited('clickhouse','`T`','*',50),'SELECT * FROM `T` LIMIT 50');
 });
@@ -71,6 +71,8 @@ test('tree actions generate dialect-aware scripts, DDL previews, and folder muta
     {name:'id',dataType:'INTEGER',nullable:false,default:null,primaryKey:true,comment:null},
     {name:'email',dataType:'TEXT',nullable:false,default:null,primaryKey:false,comment:null}
   ];
+  assert.equal(treeActions.generateTableScript('select','oracle','HR','USERS',cols),
+    'SELECT "id", "email" FROM "HR"."USERS" WHERE ROWNUM <= 200;\n');
   assert.ok(treeActions.generateTableScript('select','postgres','public','users',cols).includes('LIMIT 200;'));
   assert.ok(treeActions.generateTableScript('insert','mysql','app','users',cols).includes('INSERT INTO `app`.`users`'));
   assert.ok(treeActions.generateTableScript('update','sqlite','main','users',cols).includes('WHERE "id" = :id;'));
@@ -99,6 +101,29 @@ test('tree actions generate dialect-aware scripts, DDL previews, and folder muta
     'user'
   );
   assert.deepEqual(ranked.map(x=>x.name),['user_log','users','my_users']);
+});
+
+test('SQL scripts bind quoted names and skip generated columns without losing key predicates',()=>{
+  const cols=[{name:'id',primaryKey:true,generated:true},{name:'order item'},{name:'P2'},{name:'total',generated:true}];
+  for(const driver of ['oracle','mysql','postgres','sqlite','sqlServer','clickhouse']){
+    const script=kind=>treeActions.generateTableScript(kind,driver,'app','T',cols);
+    const insert=script('insert'),update=script('update');
+    assert.deepEqual(sqlTools.uniqueSqlParameters(insert),['p2_','P2']);
+    assert.doesNotMatch(insert,/total|:id|:order item/);
+    assert.doesNotMatch(update,/total|:order item/);
+    assert.match(update,/WHERE .*id.* = :id;/);
+    assert.match(script('delete'),/WHERE .*id.* = :id;/);
+    assert.match(script('select'),/total/);
+    if(driver==='clickhouse'){
+      assert.match(update,/^ALTER TABLE .* UPDATE/);
+      assert.match(script('delete'),/^ALTER TABLE .* DELETE\s+WHERE/);
+    }
+  }
+  assert.match(treeActions.generateTableScript('delete','sqlite','main','T',[{name:'x'}]),/WHERE 1 = 0/);
+  assert.equal(treeActions.generateTableScript('insert','mysql','app','T',[{name:'id',primaryKey:true,autoIncrement:true}]),'INSERT INTO `app`.`T` () VALUES ();\n');
+  assert.equal(treeActions.generateTableScript('insert','postgres','public','T',[{name:'id',primaryKey:true,generated:true}]),'INSERT INTO "public"."T" DEFAULT VALUES;\n');
+  assert.throws(()=>treeActions.generateTableScript('insert','oracle','APP','T',[{name:'id',primaryKey:true,generated:true}]),/writable/i);
+  assert.throws(()=>treeActions.generateTableScript('update','postgres','public','T',cols.slice(0,1)),/writable/i);
 });
 
 test('ER diagram model lays out tables, filters by focus table, and exports Mermaid',()=>{
@@ -271,6 +296,12 @@ test('native .NET 11 server: explain plan, ER completion graph, schema compare, 
     assert.equal(diagram.tables.length,2);
     assert.equal(diagram.edges.length,1);
     assert.ok(diagramModel.diagramToMermaid(diagram).includes('customers ||--o{ orders'));
+
+    const names=['orders','customers'];
+    const batch=await sidecar.diagramDetails('sqlite-a','main',names);
+    const graph=details=>diagramModel.buildDiagramFromDetails(names.map((name,i)=>({schema:'main',name,details:details[i]})));
+    assert.deepEqual(graph(batch),graph(await Promise.all(names.map(name=>sidecar.tableDetails('sqlite-a','main',name)))));
+    await assert.rejects(sidecar.diagramDetails('sqlite-a','main',Array(51).fill('orders')),/1 to 50/);
 
     // 4. Real Schema Compare between two SQLite DBs
     await sidecar.connect(srcB);
